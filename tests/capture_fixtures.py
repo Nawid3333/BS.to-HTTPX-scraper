@@ -21,6 +21,9 @@ import re
 import sys
 from pathlib import Path
 
+import lxml.etree
+import lxml.html
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config.config import SERIES_INDEX_FILE, SITE_URL  # noqa: E402
@@ -38,13 +41,31 @@ GOLDEN_FILE = FIXTURE_DIR / "golden.json"
 # failed: two of the three projects store an email address, which is not the
 # name these sites render, so every captured page kept the real account name
 # while the scrub reported success.
-_PROFILE_RE = re.compile(r"/user/profil/([^\"'/?#\s]+)", re.IGNORECASE)
+# Both forms of the account link: /user/profil/<name> (aniworld before its
+# 2026-12-01 relaunch) and /user/<name> (s.to and aniworld since).
+_PROFILE_RE = re.compile(r"/user/(?:profil/)?([^\"'/?#\s]+)", re.IGNORECASE)
+# Since /user/<name> is every user's profile, a page also links other people:
+# comment authors, activity panels. The account's own link is the one in the
+# site header; read as the account, the others were replaced as words all
+# through the page.
+_XP_HEADER_PROFILE_HREFS = "//*[@id='mainNav']//a[contains(@href, '/user/')]/@href"
+
+
+def _profile_names(html: str) -> list[str]:
+    """The names in the header's profile links; every profile link's if the page has no header."""
+    try:
+        doc = lxml.html.fromstring(html)
+    except (lxml.etree.ParserError, ValueError):
+        doc = None
+    hrefs = [str(href) for href in doc.xpath(_XP_HEADER_PROFILE_HREFS)] if doc is not None else []
+    names = [m.group(1) for href in hrefs if (m := _PROFILE_RE.search(href))]
+    return names or _PROFILE_RE.findall(html)
 
 
 def account_names_in(html: str) -> set[str]:
     """Every spelling of the logged-in account this page reveals."""
     names: set[str] = set()
-    for raw in _PROFILE_RE.findall(html):
+    for raw in _profile_names(html):
         name = raw.strip()
         if name and name.lower() != "testuser":
             names.add(name)
@@ -61,7 +82,7 @@ def scrub(html: str, extra_names: list[str] | None = None) -> str:
     names = account_names_in(html) | {n for n in (extra_names or []) if n}
     for name in sorted(names, key=len, reverse=True):
         html = re.sub(re.escape(name), "testuser", html, flags=re.IGNORECASE)
-    return _PROFILE_RE.sub("/user/profil/testuser", html)
+    return _PROFILE_RE.sub(lambda m: m.group(0)[: m.start(1) - m.start(0)] + "testuser", html)
 
 
 def pick_series(limit: int) -> list[str]:
@@ -76,7 +97,8 @@ def pick_series(limit: int) -> list[str]:
             slugs.append((entry.get("total_seasons", 0), entry.get("total_episodes", 0), m.group(1)))
     slugs.sort(reverse=True)
     picked = [s[2] for s in slugs[: limit // 3]]  # most seasons
-    picked += [s[2] for s in slugs[-(limit // 3) :]]  # fewest
+    # Guarded: with limit < 3 this is slugs[-0:], which is the whole list.
+    picked += [s[2] for s in slugs[-(limit // 3) :]] if limit // 3 else []  # fewest
     rest = [s[2] for s in slugs if s[2] not in picked]
     random.Random(20260823).shuffle(rest)
     picked += rest[: limit - len(picked)]
