@@ -276,9 +276,25 @@ async def _check_account_pages(client: httpx.AsyncClient, host: str) -> list[Res
             results.append(Result(check, FAIL, f"HTTP {resp.status_code}: page moved or gone"))
         elif not scraper_module._is_logged_in(doc):
             results.append(Result(check, FAIL, "logged-in marker not found"))
+        elif _pager_not_followed(doc, host + path):
+            # Only "reachable" was checked here once, and aniworld's December
+            # 2026 pager passed that while the scraper read page 1 alone.
+            results.append(Result(check, FAIL, "pager changed: the scraper would read page 1 only"))
         else:
             results.append(Result(check, PASS, "reachable while logged in"))
     return results
+
+
+def _pager_not_followed(doc, page_url: str) -> bool:
+    """True when the page links to page 2 or later but the scraper sees no "next" link.
+
+    Looked up by name: a scraper without account lists (bs.to) has neither.
+    """
+    highest_linked_page = getattr(scraper_module, "_highest_linked_page", None)
+    next_xpath = getattr(scraper_module, "_XP_PAGINATION_NEXT", None)
+    if highest_linked_page is None or next_xpath is None:
+        return False
+    return highest_linked_page(doc, page_url) > 1 and not doc.xpath(next_xpath)
 
 
 def have_credentials() -> bool:

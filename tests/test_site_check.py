@@ -243,6 +243,26 @@ class LayoutChangeTests(unittest.TestCase):
         _host, results = run(site, credentials=True)
         self.assert_only_failure(results, f"account page {ACCOUNT_PATHS[-1]}")
 
+    def test_an_account_page_whose_pager_the_scraper_cannot_follow(self):
+        if not ACCOUNT_PATHS:
+            self.skipTest("this site has no account pages")
+        path = ACCOUNT_PATHS[0]
+        page = f'<html><body>{{chrome}}<div class="pages-v3"><a href="{path}?page=2">2</a></div></body></html>'
+        _host, results = run(FakeSite({path: page}), credentials=True)
+        self.assert_only_failure(results, f"account page {path}")
+        self.assertIn("page 1 only", results[f"account page {path}"].detail)
+
+    def test_an_account_page_with_a_pager_the_scraper_follows(self):
+        if not ACCOUNT_PATHS:
+            self.skipTest("this site has no account pages")
+        path = ACCOUNT_PATHS[0]
+        page = (
+            f'<html><body>{{chrome}}<nav class="pager"><ul class="pager-list"><li>'
+            f'<a class="pager-btn" href="{path}?page=2" rel="next">›</a></li></ul></nav></body></html>'
+        )
+        _host, results = run(FakeSite({path: page}), credentials=True)
+        self.assertEqual(results[f"account page {path}"].status, PASS)
+
     def test_a_rejected_login(self):
         _host, results = run(FakeSite(accept_login=False), credentials=True)
         self.assert_only_failure(results, "login")
