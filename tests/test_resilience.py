@@ -4,12 +4,9 @@ Each class here pins one bug that was found by reproducing it, not by reading:
 a failed save deleting the index, a corrupt or missing index loading as empty,
 one transient error failing an entire series, an unexpected worker exception
 discarding the run, a mid-run session expiry failing every series after it, a
-fuzzy title guess silently skipping a new series, a truncated catalogue
-making the whole index look vanished, one malformed element in the index file
-discarding every good entry alongside it, and a useless newest backup hiding
-a good older one. bs.to inlines its rename filtering
-rather than exposing _filter_new_entries, so the "still scraped" case is
-covered there by the scoring tests alone.
+truncated catalogue making the whole index look vanished, one malformed element
+in the index file discarding every good entry alongside it, and a useless
+newest backup hiding a good older one.
 
 They are written against the observable behaviour rather than the internals,
 so a future refactor that keeps the guarantees keeps the tests.
@@ -38,7 +35,7 @@ import httpx  # noqa: E402
 import main  # noqa: E402
 import src.index_manager as im  # noqa: E402
 import src.scraper as sc  # noqa: E402
-from config.config import VALID_SERIES_HOSTS  # noqa: E402
+from config.config import SITE_URLS, VALID_SERIES_HOSTS  # noqa: E402
 from src.atomic_io import atomic_write_json  # noqa: E402
 from tests import test_season_parse_once as site  # noqa: E402
 
@@ -401,78 +398,6 @@ class TestSessionExpiryRecovers(QuietCase):
         self.assertEqual(login.await_count, 1, "no login was actually attempted")
 
 
-class TestRenameGuessNeverSkipsAScrape(QuietCase):
-    """A fuzzy title score must not decide what gets scraped."""
-
-    def test_unrelated_titles_are_not_called_renames(self):
-        for a, b in (
-            ("One Piece", "One Punch Man"),
-            ("Death Note", "Deadman Wonderland"),
-            ("Bleach", "Beelzebub"),
-        ):
-            with self.subTest(pair=(a, b)):
-                hits = sc._find_vanished_renames(
-                    [(a, series_url(a.lower().replace(" ", "-")))],
-                    [{"title": b, "url": series_url(b.lower().replace(" ", "-"))}],
-                )
-                self.assertEqual(hits, set(), f"{a!r} and {b!r} are different shows")
-
-    def test_an_obvious_rename_is_still_flagged(self):
-        hits = sc._find_vanished_renames(
-            [("Steins;Gate", series_url("steins-gate"))],
-            [{"title": "Steins;Gate 0", "url": series_url("steins-gate-0")}],
-        )
-        self.assertEqual(hits, {"Steins;Gate 0"})
-
-
-class TestFlaggedRenamesAreScrapedOnce(QuietCase):
-    """A new-only run must hand the rest of the run one entry per series.
-
-    Flagged renames were scraped and then appended again as bare catalogue
-    stubs (title, link, url). Keyed by title the stub came last and won:
-    "Alpensaga", six episodes on the site, showed as 0/0 in the vanished
-    table, and the save would have added it to the index with no seasons.
-    """
-
-    def _run_new_only(self, catalogue, vanished):
-        scraper = SCRAPER_CLS()
-
-        async def scrape_list(series_list, num_workers=None):
-            for info in series_list:
-                episodes = [{"number": 1, "watched": False, "title": f"{info['title']} 1"}]
-                scraper.series_data.append({**info, "seasons": [{"season": "1", "episodes": episodes}]})
-
-        with (
-            mock.patch.object(scraper, "_revalidate_ignored_series", mock.AsyncMock()),
-            mock.patch.object(scraper, "_get_all_series", mock.AsyncMock(return_value=catalogue)),
-            mock.patch.object(scraper, "_confirm_catalogue_size", return_value=True),
-            mock.patch.object(scraper, "_check_ignored_vs_catalog"),
-            mock.patch.object(scraper, "_check_index_vs_catalog"),
-            mock.patch.object(scraper, "load_existing_slugs", return_value=set()),
-            mock.patch.object(scraper, "get_ignored_slugs", return_value=set()),
-            mock.patch.object(scraper, "_vanished_index_entries", return_value=vanished),
-            mock.patch.object(scraper, "_scrape_list", side_effect=scrape_list),
-        ):
-            asyncio.run(scraper._run_new_only(None))
-        return scraper.series_data
-
-    def test_a_flagged_rename_is_in_the_results_once_with_its_episodes(self):
-        catalogue = [
-            {"title": "Alpensaga", "link": "/serie/Alpensaga", "url": series_url("Alpensaga")},
-            {"title": "Brand New", "link": "/serie/Brand-New", "url": series_url("Brand-New")},
-        ]
-        vanished = [("Die Alpensaga", series_url("Die-Alpensaga"))]
-        self.assertEqual(
-            sc._find_vanished_renames(vanished, catalogue), {"Alpensaga"}, "the premise: Alpensaga is flagged"
-        )
-
-        results = self._run_new_only(catalogue, vanished)
-
-        self.assertEqual(sorted(s["title"] for s in results), ["Alpensaga", "Brand New"], "each series exactly once")
-        for entry in results:
-            self.assertTrue(im._is_scrape_result(entry), f"{entry['title']} must carry its scraped seasons")
-
-
 class TestShortCatalogueIsQueried(TempDirCase):
     """A truncated catalogue makes every absent series look vanished."""
 
@@ -608,172 +533,6 @@ class TestMergeDoesNotMutateItsInputs(QuietCase):
             [e["watched"] for e in second["Show"]["seasons"][0]["episodes"]],
             "a second identical merge must not drift",
         )
-
-
-class TestVanishedDecisionPrompt(QuietCase):
-    """The vanished-series prompt uses a side-by-side table with per-row actions."""
-
-    @staticmethod
-    def _entries(n):
-        """(title, reason, url), the same shape all three scrapers now build."""
-        return [(f"Show{i}", "not found on bs.to", series_url(f"s{i}")) for i in range(n)]
-
-    def test_legacy_two_tuple_entries_still_work(self):
-        """Older reports and any caller still passing (title, url) must not crash."""
-        legacy = [(f"Show{i}", series_url(f"s{i}")) for i in range(3)]
-        with mock.patch("builtins.input", side_effect=["d", "y", "k", "k"]):
-            self.assertEqual(im._prompt_vanished_table(legacy, {}, {}), ["Show0"])
-
-    def test_keep_is_typed_not_assumed(self):
-        # Enter used to keep a row. There are no defaults now: it is asked
-        # again, and only a typed "k" keeps.
-        with mock.patch("builtins.input", side_effect=["", "k", "k", "k", "k", "k"]) as feeder:
-            self.assertEqual(im._prompt_vanished_table(self._entries(5), {}, {}), [])
-        self.assertEqual(feeder.call_count, 6)
-
-    def test_delete_per_item_with_confirmation(self):
-        # "d" triggers a y/n confirmation prompt
-        inputs = ["d", "y", "k", "d", "y", "k", "k"]
-        with mock.patch("builtins.input", side_effect=inputs):
-            result = im._prompt_vanished_table(self._entries(5), {}, {})
-            self.assertEqual(len(result), 2)
-
-    def test_an_endless_stream_of_unrecognized_answers_terminates(self):
-        """Regression: a constant answer that is not a row action must not
-        re-prompt forever.  A scripted feed of the removed "y"/"n" vocabulary
-        used to spin this loop, and its accumulating prompts ate tens of
-        gigabytes of memory before the run was killed.  The prompt now stops
-        re-asking after a bounded number of bad answers and keeps the entry.
-        """
-        with mock.patch("builtins.input", return_value="n") as feeder:
-            result = im._prompt_vanished_table(self._entries(5), {}, {})
-        self.assertEqual(result, [], "a stalled feed must keep every entry")
-        # Every row was reached: the bounded loop did not stop the whole table,
-        # and no row needed more than the cap plus its final keep answer.
-        self.assertLessEqual(feeder.call_count, len(self._entries(5)) * (im._PROMPT_MAX_UNRECOGNIZED + 1))
-
-    def test_a_few_bad_answers_still_get_another_chance(self):
-        # Typos re-prompt; only a sustained stream gives up. "d" then a
-        # confirmation after two mistakes proves the counter resets per row.
-        inputs = ["x", "x", "d", "y", "k"]
-        with mock.patch("builtins.input", side_effect=inputs):
-            result = im._prompt_vanished_table(self._entries(2), {}, {})
-            self.assertEqual(result, ["Show0"])
-
-    def test_eof_on_delete_confirmation_keeps_the_entry(self):
-        """stdin closing right after a "d" must not crash the prompt.
-
-        The row prompt is EOF-guarded, but the delete confirmation used to
-        call input() bare: an EOF there escaped _prompt_vanished_table and
-        killed the whole cleanup, losing the keep decisions already made.
-        """
-        with mock.patch("builtins.input", side_effect=["d", EOFError, "k"]) as feeder:
-            result = im._prompt_vanished_table(self._entries(2), {}, {})
-        self.assertEqual(result, [], "the EOF'd row must be kept, not deleted")
-        self.assertLess(feeder.call_count, 10, "the prompt must not loop after EOF")
-
-    def test_open_all_opens_this_and_remaining_rows(self):
-        """'oa' hands the current row and every remaining row to the confirmed-
-        batch helper -- not one tab per keystroke. After it, row 1 still needs
-        its own decision, so 'oa' never deletes or keeps anything by itself."""
-        with (
-            mock.patch.object(im, "_open_rows_in_browser", autospec=True) as bulk,
-            mock.patch.object(im, "_open_urls_for_comparison", autospec=True) as single,
-            mock.patch("builtins.input", side_effect=["oa", "k", "k", "k", "k", "k"]) as feeder,
-        ):
-            result = im._prompt_vanished_table(self._entries(5), {}, {})
-        self.assertEqual(result, [], "no explicit delete means everything is kept")
-        single.assert_not_called()  # 'oa' must go through the batched helper
-        opened_rows = bulk.call_args[0][0]
-        self.assertEqual([r["v_title"] for r in opened_rows], [f"Show{i}" for i in range(5)])
-        self.assertEqual(feeder.call_count, 6, "'oa' for row 1, then one answer per row")
-
-    def test_open_all_then_normal_decisions_still_work(self):
-        """After an 'oa' the per-row prompt keeps walking: row 1 can still be
-        deleted right after the bulk open, and later rows keep their own
-        decisions."""
-        with (
-            mock.patch.object(im, "_open_rows_in_browser", autospec=True) as bulk,
-            mock.patch("builtins.input", side_effect=["oa", "d", "y", "k", "k", "k"]) as feeder,
-        ):
-            result = im._prompt_vanished_table(self._entries(4), {}, {})
-        self.assertEqual(result, ["Show0"], "only the explicitly-deleted row goes")
-        self.assertEqual(len(bulk.call_args[0][0]), 4, "all 4 rows went to the bulk open")
-        self.assertEqual(feeder.call_count, 6)
-
-
-class TestVerifyAcceptsBothVanishedShapes(QuietCase):
-    """This project builds 2-tuples, the siblings add a reason.
-
-    Verification accepts either, so the shared shape cannot crash the step.
-    """
-
-    def _verify(self, entries):
-        scraper = SCRAPER_CLS()
-        # Empty URLs short-circuit before any request, so this stays offline.
-        with mock.patch.object(SCRAPER_CLS, "_login_client", new=mock.AsyncMock()):
-            return asyncio.run(scraper.verify_vanished_and_candidates(entries, []))
-
-    def test_two_tuple_entries_do_not_raise(self):
-        verified, _ = self._verify([("Show", "")])
-        # No URL, nothing fetched: unknown (None), not gone (False).
-        self.assertEqual(verified, [("Show", "", None)])
-
-    # With no URL nothing is fetched, so the verdict is None ("could not tell"),
-    # not False ("the site says it is gone"); see TestVanishedCheckTellsGoneFromUnknown.
-    def test_three_tuple_entries_do_not_raise(self):
-        verified, _ = self._verify([("Show", "not found on bs.to", "")])
-        self.assertEqual(verified, [("Show", "", None)])
-
-
-class TestRescrapeTrustsReachability(QuietCase):
-    """A rescrape may only rewrite a row when the page was actually reached."""
-
-    class _FakeScraper:
-        """Mirrors the real contract: every entry comes back either way, and
-        only the flag says whether the fetch landed."""
-
-        def __init__(self, reachable):
-            self.reachable = reachable
-
-        async def verify_vanished_and_candidates(self, vanished, candidates):
-            verified_vanished = [("Renamed Title", url, self.reachable) for _title, url in vanished]
-            verified_candidates = []
-            for entry in candidates:
-                verified = dict(entry)
-                verified["title"] = "Verified New Title"
-                verified["_verified_reachable"] = self.reachable
-                verified_candidates.append(verified)
-            return verified_vanished, verified_candidates
-
-    @staticmethod
-    def _row():
-        return {
-            "v_title": "Old Title",
-            "v_url": series_url("old"),
-            "old_entry": {},
-            "n_title": "New Title",
-            "n_url": series_url("new"),
-            "new_entry": {"title": "New Title", "url": series_url("new")},
-            "reason": "weak",
-        }
-
-    def test_unreachable_leaves_row_untouched(self):
-        row = self._row()
-        self.assertFalse(im._rescrape_row(row, self._FakeScraper(False), {}))
-        self.assertEqual(row["v_title"], "Old Title")
-        self.assertEqual(row["n_title"], "New Title")
-
-    def test_reachable_updates_row(self):
-        row = self._row()
-        self.assertTrue(im._rescrape_row(row, self._FakeScraper(True), {}))
-        self.assertEqual(row["v_title"], "Renamed Title")
-        self.assertEqual(row["n_title"], "Verified New Title")
-
-    def test_missing_scraper_is_reported_not_raised(self):
-        row = self._row()
-        self.assertFalse(im._rescrape_row(row, None, {}))
-        self.assertEqual(row["v_title"], "Old Title")
 
 
 class TestBatchFileExportAppends(QuietCase):
@@ -1910,28 +1669,6 @@ class TestASaveNeverOverwritesAnotherWritersChanges(_IndexLoadCase):
         self.assertEqual(self._titles_on_disk(), ["Alpha", "Beta", "Other"])
 
 
-class TestAFailedVerificationDoesNotSinkTheSave(QuietCase):
-    """The optional live check in the vanished table must not abort the run.
-
-    A failed sign-in there escaped into the run's catch-all, which threw away
-    the save that follows -- every approval of the run with it.
-    """
-
-    def test_the_table_still_runs_on_the_runs_own_data(self):
-        old = {"Gone": {"title": "Gone", "url": series_url("gone"), "link": series_url("gone"), "seasons": []}}
-        fresh = {"title": "Fresh", "url": series_url("fresh"), "link": series_url("fresh"), "seasons": []}
-
-        class _Scraper:
-            async def verify_vanished_and_candidates(self, *_args):
-                raise RuntimeError("Login failed — check credentials")
-
-        # Re-verify: y. Row "Gone": keep.
-        with mock.patch("builtins.input", side_effect=["y", "k"]) as feeder:
-            kept = im.show_vanished_series(old, set(), "all", new_data=[fresh], scraper=_Scraper())
-        self.assertEqual(kept, [("Gone", "not found on bs.to")])
-        self.assertEqual(feeder.call_count, 2)
-
-
 class TestASeriesPageThatIsNotMarkupIsAParseFailure(QuietCase):
     """A body lxml cannot build a tree from ends the series, and says so.
 
@@ -2204,42 +1941,59 @@ class TestVanishedCheckTellsGoneFromUnknown(QuietCase):
     """One 502 used to be reported as "the series really is gone".
 
     verify_series_url made one bare GET, no retry, no pacing, and anything but
-    a served page came back as not reachable -- which the vanished prompt
-    announces as gone, right before the user decides whether to delete.
+    a served page came back as not reachable -- which the save then announced
+    as gone, right before the user decided whether to remove it.
     """
 
     def setUp(self):
         super().setUp()
         _no_backoff(self)
 
-    def _verdict(self, statuses):
+    def _page(self, statuses):
         fake = _FakeSite()
         fake.faults[site.SERIES_URL] = list(statuses)
         with mock.patch.object(sc.httpx, "AsyncClient", fake.client):
-            verified, _ = asyncio.run(SCRAPER_CLS().verify_vanished_and_candidates([("Show", site.SERIES_URL)], []))
-        return verified[0][2]
+            pages = asyncio.run(SCRAPER_CLS().check_series_pages([site.SERIES_URL]))
+        return pages[site.SERIES_URL]
 
     def test_one_bad_gateway_is_retried_not_reported_gone(self):
-        self.assertIs(self._verdict([502]), True)
+        page = self._page([502])
+        self.assertTrue(page["reachable"])
+        self.assertEqual(page["final_url"], site.SERIES_URL)
 
     def test_a_site_that_keeps_failing_is_unknown_not_gone(self):
-        self.assertIsNone(self._verdict([502] * sc._MAX_ATTEMPTS))
+        page = self._page([502] * sc._MAX_ATTEMPTS)
+        self.assertFalse(page["reachable"])
+        self.assertFalse(page["gone"])
 
     def test_a_series_the_site_says_is_missing_is_gone(self):
-        self.assertIs(self._verdict([404]), False)
+        self.assertTrue(self._page([404])["gone"])
 
-    def test_the_prompt_does_not_call_an_unknown_gone(self):
+    def test_the_page_is_read_on_the_active_host(self):
+        """The stored URL may name a mirror that is down; the run signed in on another."""
+        active, mirror = SITE_URLS[0], SITE_URLS[1]
+        stored = f"{mirror.rstrip('/')}{urlparse(site.SERIES_URL).path}"
+        fake = _FakeSite()
+        scraper = SCRAPER_CLS()
+        scraper.site_url = active
+        with mock.patch.object(sc.httpx, "AsyncClient", fake.client):
+            page = asyncio.run(scraper.check_series_pages([stored]))[stored]
+        self.assertTrue(page["reachable"])
+        read = [url for url in fake.requests if urlparse(url).path == urlparse(stored).path]
+        self.assertTrue(read)
+        self.assertEqual({urlparse(url).netloc for url in read}, {urlparse(active).netloc})
+
+    def test_the_save_does_not_call_an_unknown_gone(self):
+        url = series_url("old")
+
         class _Unknown:
-            async def verify_vanished_and_candidates(self, vanished, candidates):
-                return [(title, url, None) for title, url in vanished], []
+            async def check_series_pages(self, urls):
+                return {u: {"url": u, "final_url": u, "reachable": False, "gone": False} for u in urls}
 
-        row = {"v_title": "Old Title", "v_url": series_url("old"), "new_entry": None}
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertFalse(im._rescrape_row(row, _Unknown(), {}))
-        self.assertIn("could not be checked", out.getvalue())
-        self.assertNotIn("really is gone", out.getvalue())
-        self.assertEqual(row["v_title"], "Old Title")
+            states = im._gone_page_states(_Unknown(), {"Old Title": {"title": "Old Title", "url": url, "link": url}})
+        self.assertEqual(states, {"Old Title": ("unknown", None)})
 
 
 class TestTheStartupCheckKeepsThePasswordOffPlainHttp(QuietCase):

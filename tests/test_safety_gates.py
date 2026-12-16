@@ -11,9 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import tempfile
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import main
@@ -25,7 +23,6 @@ ALL_GATES = ("new_series", "new_episodes", "watched", "unwatched", "episode_remo
 
 # change category -> (sample entry, words from its prompt, gate it opens)
 CATEGORIES = {
-    "new_series": ("A", "Add these new series", "new_series"),
     "new_episodes": (("A", "Season 1", 1), "Add these new episodes", "new_episodes"),
     "newly_watched": (("A", "Season 1", 1), "marked as WATCHED", "watched"),
     "newly_unwatched": (("A", "Season 1", 1), "marked as UNWATCHED", "unwatched"),
@@ -75,80 +72,15 @@ class ChangeConfirmationTests(unittest.TestCase):
                 allowed = _confirm(_changes(*CATEGORIES), _Answers(default=answer))
                 self.assertEqual([g for g in ALL_GATES if allowed[g]], [])
 
-    def test_a_declined_new_series_is_not_asked_about_again(self):
-        answers = _Answers()
-        _confirm(_changes("new_series", "newly_watched"), answers)
-        self.assertTrue(any("new series" in p for p in answers.asked))
-        self.assertFalse(any("WATCHED" in p for p in answers.asked), "watch state of a refused series was asked")
-
-
-def _mismatch(severity, title="A"):
-    return {
-        "title": title,
-        "severity": severity,
-        "issues": [{"type": "total_episode_count", "old": 12, "new": 10, "diff": -2, "percent_diff": -16.7}],
-    }
-
-
-class EpisodeMismatchDialogTests(unittest.TestCase):
-    """The integrity dialog, including the path that deletes and re-scrapes."""
-
-    def setUp(self):
-        # The dialog appends to logs/integrity_check.log next to the package;
-        # point that at a temp dir so tests never write into the real log.
-        tmp = tempfile.mkdtemp()
-        patcher = mock.patch.object(im, "__file__", str(Path(tmp) / "src" / "index_manager.py"))
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        entry = series("A", slug="A")
-        entry["url"] = entry["link"] = "/serie/A"
-        self.old_data = {"A": entry}
-
-    def _run(self, mismatches, *answers):
-        with mock.patch("builtins.input", side_effect=list(answers)), captured_output():
-            return im._prompt_episode_mismatches(mismatches, self.old_data, active_site_url="https://mirror.example/")
-
-    def test_info_only_is_approved_without_asking(self):
-        self.assertEqual(self._run([_mismatch("info")]), (True, None))
-
-    def test_warnings_need_an_explicit_yes(self):
-        self.assertEqual(self._run([_mismatch("warning")], "y"), (True, None))
-        self.assertEqual(self._run([_mismatch("warning")], "n"), (False, None))
-
-    def test_a_wrong_answer_to_the_warnings_is_asked_again(self):
-        # Enter and "j" used to count as no and cancel the merge. Only y or n
-        # answers now, and the question comes back until one is given.
-        for wrong in ("", "j", "yes"):
-            for then, expected in (("y", (True, None)), ("n", (False, None))):
-                with self.subTest(wrong=wrong, then=then):
-                    self.assertEqual(self._run([_mismatch("warning")], wrong, then), expected)
-
-    def test_cancel_discards_the_merge(self):
-        self.assertEqual(self._run([_mismatch("critical")], "3"), (False, None))
-
-    def test_rescrape_hands_back_the_entry_and_an_absolute_url(self):
-        proceed, data = self._run([_mismatch("critical")], "2")
-        self.assertFalse(proceed)
-        assert data is not None
-        self.assertEqual(data["urls"], ["https://mirror.example/serie/A"])
-        self.assertEqual(data["titles"], ["A"])
-        self.assertIs(data["series"]["A"], self.old_data["A"])
-
-    def test_rescrape_of_an_entry_that_cannot_be_found_gives_up(self):
-        self.assertEqual(self._run([_mismatch("critical", title="Unknown")], "2"), (False, None))
-
-    def test_proceeding_leaves_every_deletion_to_its_own_prompt(self):
-        # Proceeding is not destructive: the merge still asks separately before
-        # removing any episode or season, and those prompts default to keep.
-        self.assertEqual(self._run([_mismatch("critical")], "1"), (True, None))
-
-    def test_only_a_listed_option_is_an_answer(self):
-        # Enter and any typo used to proceed with the merge. They are asked
-        # again now, and the option given afterwards is the one that counts.
-        for wrong in ("", "4", "x", "12"):
-            with self.subTest(wrong=wrong):
-                self.assertEqual(self._run([_mismatch("critical")], wrong, "1"), (True, None))
-                self.assertEqual(self._run([_mismatch("critical")], wrong, "3"), (False, None))
+    def test_new_series_are_not_a_category_here(self):
+        """They are settled on the site-changes screen before the diff; were one
+        to reach these prompts anyway, it stays out of the index."""
+        changes = _changes()
+        changes["new_series"] = ["A"]
+        answers = _Answers(default="y")
+        allowed = _confirm(changes, answers)
+        self.assertEqual(answers.asked, [])
+        self.assertFalse(allowed["new_series"])
 
 
 def _index_with(*entries):

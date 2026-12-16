@@ -42,14 +42,12 @@ from src import (
     genre_stats,
     term,
 )
-from src.atomic_io import atomic_write_json, atomic_write_text
+from src.atomic_io import atomic_write_text
 from src.index_manager import (
     IndexManager,
     _extract_slug,
     confirm_and_save_changes,
     get_episode_counts,
-    replace_critical_series,
-    show_vanished_series,
 )
 from src.scraper import (
     BsToScraper,
@@ -702,71 +700,18 @@ def _probe_sites_before_scrape(scraper, idx_mgr=None):
     return scraper.site_url
 
 
-def _read_ignored_vanished():
-    """Return the slugs the user has chosen not to delete, or None if the file cannot be read.
+def _vanished_in_host_report(idx_mgr=None, seen_slugs=None):
+    """Return {slug: title} for index entries the startup host check found on no host.
 
-    None, not an empty set, so a caller about to write the file back can
-    tell "nothing ignored" from "could not read it": adding to an empty set
-    and saving would replace every slug the user ever chose to ignore with
-    only the new ones.
-    """
-    path = os.path.join(DATA_DIR, "ignored_vanished.json")
-    if not os.path.exists(path):
-        return set()
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, list):
-            return slug_keys(data)
-        if isinstance(data, dict):
-            return slug_keys(data.get("slugs", []))
-        logger.warning("Ignored vanished file holds a %s, not a list of slugs", type(data).__name__)
-    except (ValueError, OSError) as exc:
-        logger.warning("Could not read ignored vanished file: %s", exc)
-    return None
-
-
-def _load_ignored_vanished():
-    """Load slugs the user has chosen not to delete; empty if the file cannot be read."""
-    ignored = _read_ignored_vanished()
-    return set() if ignored is None else ignored
-
-
-def _save_ignored_vanished(slugs):
-    """Persist slugs the user has chosen not to delete; True once written.
-
-    Written through atomic_write_json like every other data file. A plain
-    open("w") emptied the file before writing it, so a crash or a full disk
-    in between left it empty or cut short -- and the next load read that as
-    "nothing is ignored" and asked about every entry again.
-    """
-    path = os.path.join(DATA_DIR, "ignored_vanished.json")
-    try:
-        atomic_write_json(path, {"slugs": sorted(slugs)})
-    except OSError as exc:
-        logger.warning("Could not save ignored vanished file: %s", exc)
-        print(f"  ✗ Could not save {os.path.basename(path)}: {exc}")
-        return False
-    return True
-
-
-def _find_vanished_to_clean(idx_mgr=None, ignored=None, seen_slugs=None):
-    """Return slug->title mapping for vanished entries that can be cleaned.
-
-    Reads the most recent mismatch report. Only slugs reported as
-    'only_in_index' by every reachable host are considered vanished.
-    Slugs in the ignored set are skipped.
+    Reads the mismatch report the host check writes at startup. Only slugs
+    every reachable host reported as 'only_in_index' count.
 
     Args:
         seen_slugs: slugs the site served during the run that just finished.
-            The report is written once at startup, so by the time anything
-            acts on it a scrape may have proven those entries alive -- and a
-            series the site just handed us is not vanished, whatever an older
-            report says. Without this the cleanup deleted freshly scraped
-            entries and the next run added them straight back.
+            The report is written once at startup, so a scrape may have proven
+            some of them alive since -- a series the site just handed us is not
+            vanished, whatever an older report says.
     """
-    if ignored is None:
-        ignored = _load_ignored_vanished()
     report_path = os.path.join(DATA_DIR, "mismatch_report.json")
     if not os.path.exists(report_path):
         return {}
@@ -777,107 +722,39 @@ def _find_vanished_to_clean(idx_mgr=None, ignored=None, seen_slugs=None):
         logger.warning("Could not read mismatch report: %s", exc)
         return {}
 
-    host_reports = report.get("hosts", [])
-    if not host_reports:
+    in_only_sets = [slug_keys(h.get("only_in_index", [])) for h in report.get("hosts", [])]
+    if not any(in_only_sets):
         return {}
-
-    in_only_sets = [slug_keys(h.get("only_in_index", [])) for h in host_reports]
-    if not in_only_sets or not any(in_only_sets):
-        return {}
-
-    vanished_slugs = set.intersection(*in_only_sets) - ignored - slug_keys(seen_slugs or ())
+    vanished_slugs = set.intersection(*in_only_sets) - slug_keys(seen_slugs or ())
     if not vanished_slugs:
         return {}
 
     if idx_mgr is None:
         idx_mgr = IndexManager(SERIES_INDEX_FILE)
-
     title_by_slug = {}
     for title, series in idx_mgr.series_index.items():
         slug = _extract_slug(series)
         if slug in vanished_slugs:
             title_by_slug[slug] = title
-
     return title_by_slug
 
 
 def _notify_vanished_at_startup(idx_mgr=None, seen_slugs=None):
-    """Print a notification when vanished entries exist, without prompting.
+    """Say how many indexed series no host lists, without prompting.
+
+    Only a run that reads the site's full list (option 1 or 2) decides about
+    them, on its site-changes screen; everything else only says so.
 
     Args:
         seen_slugs: slugs this run proved alive, if any. A targeted run
-            fetches no catalogue but still scrapes something, and an entry it
-            just read is not vanished whatever the startup report says.
+            fetches no list but still scrapes something, and an entry it just
+            read is not vanished whatever the startup report says.
     """
-    title_by_slug = _find_vanished_to_clean(idx_mgr, seen_slugs=seen_slugs)
+    title_by_slug = _vanished_in_host_report(idx_mgr, seen_slugs=seen_slugs)
     if not title_by_slug:
         return
-    print(f"\n  ⚠ {len(title_by_slug)} series in index are not on any reachable host.")
-    print("  → Run option 1 or 2 to verify, then choose whether to remove them.")
-
-
-def _prompt_clean_vanished(idx_mgr: IndexManager | None = None, scraper=None, seen_slugs=None):
-    """Ask what to do with report-only vanished entries, and update the ignored list.
-
-    The decision goes through show_vanished_series -- the same table the
-    scrape-time check uses -- so an entry reaching this point is shown with its
-    stored progress and can be re-scraped live before anything is deleted. This
-    was a bare "delete all of these? (y/n)", which is a lot of trust to ask for
-    a list the user cannot inspect: every entry carries watch history, and one
-    keystroke dropped all of it.
-
-    Args:
-        scraper: optional scraper for the table's live re-scrape action.
-        seen_slugs: slugs the site served during the run that just finished;
-            those are alive whatever the startup report says.
-
-    Returns True if anything was removed.
-    """
-    if idx_mgr is None:
-        idx_mgr = IndexManager(SERIES_INDEX_FILE)
-
-    title_by_slug = _find_vanished_to_clean(idx_mgr, seen_slugs=seen_slugs)
-    if not title_by_slug:
-        return False
-
-    titles = sorted(title_by_slug.values())
-    print(f"\n⚠ {len(titles)} series found in index but not on site:")
-    for title in titles:
-        print(f"    - {title}")
-
-    # show_vanished_series reports whatever is missing from the slug set it is
-    # handed, so hand it every index slug except these. The startup report is
-    # the only evidence available here; re-deriving it would mean a second
-    # catalogue fetch the probe already paid for.
-    vanished_slugs = set(title_by_slug)
-    all_slugs = {_extract_slug(entry) for entry in idx_mgr.series_index.values()} - {None}
-    before = len(idx_mgr.series_index)
-
-    kept = show_vanished_series(
-        dict(idx_mgr.series_index),
-        all_slugs - vanished_slugs,
-        "all",
-        index_file=SERIES_INDEX_FILE,
-        scraper=scraper,
-    )
-    idx_mgr.load_index()
-    removed = before - len(idx_mgr.series_index)
-
-    kept_titles = {title for title, _ in kept}
-    kept_slugs = {slug for slug, title in title_by_slug.items() if title in kept_titles}
-    if kept_slugs and term.confirm(f"\nStop reporting the {len(kept_slugs)} kept entry(s) as vanished? (y/n): "):
-        ignored = _read_ignored_vanished()
-        if ignored is None:
-            print("  ✗ ignored_vanished.json could not be read, so it was left as it is.")
-            print("    Repair or delete it; these entries are asked about again next time.")
-        else:
-            ignored.update(kept_slugs)
-            if _save_ignored_vanished(ignored):
-                print(f"  Ignored {len(kept_slugs)} vanished slug(s) — will not prompt again.")
-
-    if removed:
-        logger.info("Removed %d vanished series from index after scrape: %s", removed, titles[:10])
-    return bool(removed)
+    print(f"\n  ⚠ {len(title_by_slug)} series in the index are not on the site.")
+    print("  → Run option 1 or 2: that scrape lists them and removes them on one y.")
 
 
 def _prompt_genre_choice(choices: dict[str, str], *, allow_back: bool = True) -> str:
@@ -1300,18 +1177,8 @@ def _run_scrape_and_save(
     description,
     success_msg,
     no_data_msg,
-    *,
-    post_scrape_allow_rescrape=True,
-    replace_entries=None,
 ):
     """Create scraper, run, confirm & save.
-
-    Args:
-        post_scrape_allow_rescrape: If False, suppress the status
-            alert rescrape prompt (used during recursive rescrapes).
-        replace_entries: Index entries the integrity check chose to
-            rescrape. What the run reads is offered as their replacement
-            (replace_critical_series) instead of being merged.
 
     Returns the scraper instance or None on error.
     """
@@ -1335,103 +1202,32 @@ def _run_scrape_and_save(
         # (e.g. all retries failing again) is misreported as a success below.
         successful_data = [s for s in scraper.series_data if isinstance(s, dict) and not s.get("_error")]
 
-        if successful_data and replace_entries is not None:
-            # The integrity check's rescrape: the merge already ran for the
-            # rest of the outer run, so this only offers each re-read series
-            # in place of its entry. Series that failed again keep theirs.
-            replace_critical_series(replace_entries, successful_data, SERIES_INDEX_FILE)
-        elif successful_data:
-            catalogue_slugs = slug_keys(
-                scraper.get_series_slug_from_url(s.get("link", "")) for s in (scraper.all_discovered_series or [])
-            )
-            # Everything this run proved alive. A run that fetched no
-            # catalogue still scraped something, and what it read is then its
-            # only evidence -- enough to keep a freshly scraped entry off the
-            # vanished list the startup report still names.
-            seen_slugs = catalogue_slugs | slug_keys(
-                scraper.get_series_slug_from_url(s.get("link", "") or s.get("url", "")) for s in successful_data
-            )
-            scope = "new_only" if run_kwargs.get("new_only") else "all"
-            # True when show_vanished_series ran its decision table over these
-            # entries. The startup report lists what is missing from every
-            # reachable host, which is a subset of what that table already
-            # asked about, so a second pass would ask the same question twice.
-            # BS.to tracks no subscription or watchlist state, so scope is
-            # always "all" or "new_only" and this is True on every catalogued
-            # run: the report-driven prompt below is dormant here. It is kept
-            # because the siblings reach it through their account scopes,
-            # whose table is informational only, and BS.to would reach it the
-            # moment it gains a scope of that kind.
-            already_offered = scraper.all_discovered_series is not None and scope in ("all", "new_only")
+        # The site's full list, when this run read it: only then can the save
+        # tell which indexed series are gone from the site.
+        catalogue_slugs = None
+        if scraper.all_discovered_series is not None:
+            catalogue_slugs = {_extract_slug(s) for s in scraper.all_discovered_series} - {None}
 
-            if scraper.all_discovered_series is not None:
-                idx_mgr = IndexManager(SERIES_INDEX_FILE)
-                show_vanished_series(
-                    idx_mgr.series_index,
-                    catalogue_slugs,
-                    scope,
-                    index_file=SERIES_INDEX_FILE,
-                    new_data=scraper.series_data,
-                    scraper=scraper,
-                )
-                # Always reload: show_vanished_series may have deleted entries from disk
-                idx_mgr.load_index()
-
+        # A run that read the list goes to the save even when it scraped
+        # nothing: a new-only run with nothing new still has to say whether
+        # the index and the site are in sync, and offer what is gone.
+        if successful_data or catalogue_slugs is not None:
             saved, changes = confirm_and_save_changes(
                 scraper.series_data,
                 description,
-                active_site_url=active_site_url,
+                catalogue_slugs=catalogue_slugs,
+                scraper=scraper,
             )
-            result = saved if isinstance(saved, dict) else {}
-            if result.get("action") == "rescrape":
-                # Rescrape first, replace after: the critical series stay in
-                # the index until each one has been read again and the user
-                # has approved its swap (replace_critical_series). Deleting
-                # them up front lost them for good whenever the rescrape
-                # failed or its prompts were declined.
-                n = len(result["urls"])
-                print(f"\n→ Rescraping {n} critical series (they stay in the index until you approve a swap)...\n")
-                return _run_scrape_and_save(
-                    # No checkpoint: a rescrape nested in this call must not
-                    # replace or delete the outer run's -- a paused run's
-                    # checkpoint used to vanish here while the outer call
-                    # still reported it preserved.
-                    run_kwargs={"url_list": result["urls"], "parallel": False, "checkpoint": False},
-                    description=f"Rescrape critical series ({n})",
-                    success_msg=f"Critical series rescraping completed! {n} series updated.",
-                    no_data_msg="No data scraped for critical series -- they stay in the index unchanged",
-                    post_scrape_allow_rescrape=True,
-                    replace_entries=result["series"],
-                )
-            elif saved:
+            if saved and successful_data:
                 print(f"\n✓ {success_msg}")
                 print_scraped_series_status(changes)
-                if not post_scrape_allow_rescrape:
-                    return scraper
                 logger.info(success_msg)
-                # Final cross-check: scraped count vs index count
-                # Only meaningful for full scrapes, not for new_only/batch/retry/single modes.
-                # Left as None on the paths that skip the cross-check below;
-                # _prompt_clean_vanished builds its own manager in that case.
-                idx_mgr2 = None
-                if scraper.all_discovered_series is not None and not run_kwargs.get("new_only"):
-                    scraped_count = len(successful_data)
-                    idx_mgr2 = IndexManager(SERIES_INDEX_FILE)
-                    idx_count = len(idx_mgr2.series_index)
-                    if scraped_count == idx_count:
-                        print(f"  Index count: {idx_count}  →  match = True")
-                    else:
-                        diff = scraped_count - idx_count
-                        sign = "+" if diff > 0 else ""
-                        print(f"  Index count: {idx_count}  →  match = False ({sign}{diff} difference)")
-                        print("  → Vanished/renamed series were already checked above.")
-                # A run that fetched no catalogue has no evidence to delete
-                # on, so it only says what is flagged and leaves the decision
-                # to a later scrape.
-                if scraper.all_discovered_series is None:
-                    _notify_vanished_at_startup(idx_mgr2, seen_slugs=seen_slugs)
-                elif not already_offered:
-                    _prompt_clean_vanished(idx_mgr2, scraper=scraper, seen_slugs=seen_slugs)
+            if saved and catalogue_slugs is None:
+                # Everything this run proved alive: what it read is its only
+                # evidence, enough to keep a freshly scraped entry off the
+                # startup report's list. A failed fetch proves nothing.
+                seen_slugs = {_extract_slug(s) for s in successful_data} - {None}
+                _notify_vanished_at_startup(seen_slugs=seen_slugs)
         else:
             if run_kwargs.get("retry_failed") and scraper.failed_links:
                 n = len(scraper.failed_links)

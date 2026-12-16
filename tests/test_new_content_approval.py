@@ -18,6 +18,11 @@ content that is not being stored, so it drops out of the later prompts.
 Refusing a state gate keeps the content but resets that state to the
 expected default.
 
+In a real save, new series are settled before this diff, on the save's
+site-changes screen: one y takes each as the site shows it, watched state
+included, so step 1 is never asked here. The merge still honours the
+new-series gate and its cascade, and that is what these tests pin.
+
 Run with:  python -m unittest discover -s tests
 """
 

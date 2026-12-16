@@ -103,44 +103,6 @@ class SaveTests(unittest.TestCase):
         self.assertEqual(changes["removed_episodes"], [])
 
 
-class RemovalTests(unittest.TestCase):
-    def test_removing_one_namesake_leaves_the_other(self):
-        waldern = series("Wäldern", slug="waldern")
-        path = write_index([waldern, series("Wäldern", slug="wldern")])
-        self.assertEqual(im.remove_series_from_index(path, [waldern]), 1)
-        self.assertEqual(_slugs(_read(path)), ["wldern"])
-
-
-class _RenamedOnSite:
-    """A scraper whose live check finds the vanished URL alive under a new title."""
-
-    def __init__(self, new_title):
-        self.new_title = new_title
-
-    async def verify_vanished_and_candidates(self, vanished, candidates):
-        return [(self.new_title, url, True) for _title, url in vanished], []
-
-
-class VanishedTableTests(unittest.TestCase):
-    def test_a_live_rename_does_not_redirect_the_delete(self):
-        """Delete after a re-scrape must still target the row's own entry.
-
-        The re-scrape renamed the row to the title the site now shows. The
-        delete then used that title, so it hit a different series already
-        filed under it -- or nothing at all.
-        """
-        gone = series("Gone", slug="gone", watched=3)
-        other = series("Other", slug="other", watched=5)
-        old_data = {"Gone": gone, "Other": other}
-        vanished = [("Gone", "not found", gone["url"])]
-        with (
-            mock.patch("builtins.input", side_effect=["r", "d", "y"]),
-            captured_output(),
-        ):
-            to_delete = im._prompt_vanished_table(vanished, {}, old_data, scraper=_RenamedOnSite("Other"))
-        self.assertEqual(to_delete, ["Gone"])
-
-
 class OngoingExportTests(unittest.TestCase):
     def test_each_ongoing_namesake_exports_its_own_url(self):
         path = write_index(

@@ -1,8 +1,9 @@
-"""Critical regression tests for vanished-series cleanup and ignore persistence.
+"""The startup host report on series no host lists: a notice, never a prompt.
 
-These tests exercise the new _find_vanished_to_clean / _prompt_clean_vanished /
-_notify_vanished_at_startup helpers using temporary files only.  They never
-read from or write to the real data/ directory.
+_vanished_in_host_report reads the mismatch report the startup host check
+writes; _notify_vanished_at_startup only says how many there are and points
+at option 1 or 2, whose site-changes screen settles them. These tests use
+temporary files only and never touch the real data/ directory.
 """
 
 from __future__ import annotations
@@ -19,15 +20,8 @@ import config.config as cfg
 import main
 
 
-@contextlib.contextmanager
-def _quiet():
-    """Swallow the decision table's output so the suite stays readable."""
-    with contextlib.redirect_stdout(io.StringIO()):
-        yield
-
-
-class VanishedCleanupTests(unittest.TestCase):
-    """Verify cleanup logic and persistence in isolation."""
+class VanishedNoticeTests(unittest.TestCase):
+    """What the report says, and that it only ever says it."""
 
     def _make_index_entry(self, title: str, slug: str) -> dict:
         # Use a host and path shape that passes the project's URL validator.
@@ -35,7 +29,6 @@ class VanishedCleanupTests(unittest.TestCase):
         return {
             "title": title,
             "url": url,
-            "link": url,
             "total_seasons": 0,
             "total_episodes": 0,
             "watched_episodes": 0,
@@ -46,7 +39,6 @@ class VanishedCleanupTests(unittest.TestCase):
     def _patch_paths(self, tmp: str):
         index_path = os.path.join(tmp, "series_index.json")
         mismatch_path = os.path.join(tmp, "mismatch_report.json")
-        ignored_path = os.path.join(tmp, "ignored_vanished.json")
 
         patches = [
             patch.object(cfg, "SERIES_INDEX_FILE", index_path),
@@ -57,7 +49,7 @@ class VanishedCleanupTests(unittest.TestCase):
         for p in patches:
             p.start()
         self.addCleanup(lambda: [p.stop() for p in patches])
-        return index_path, mismatch_path, ignored_path
+        return index_path, mismatch_path
 
     def _write_index(self, path: str, entries: list[dict]):
         with open(path, "w", encoding="utf-8") as f:
@@ -77,24 +69,24 @@ class VanishedCleanupTests(unittest.TestCase):
 
     def test_no_mismatch_report_returns_empty(self):
         with tempfile.TemporaryDirectory(prefix="bs_vanished_") as tmp:
-            index_path, mismatch_path, _ = self._patch_paths(tmp)
+            index_path, mismatch_path = self._patch_paths(tmp)
             self._write_index(index_path, [self._make_index_entry("Alpha", "alpha")])
 
-            result = main._find_vanished_to_clean()
+            result = main._vanished_in_host_report()
             self.assertEqual(result, {})
 
     def test_vanished_found_when_present_on_all_hosts(self):
         with tempfile.TemporaryDirectory(prefix="bs_vanished_") as tmp:
-            index_path, mismatch_path, _ = self._patch_paths(tmp)
+            index_path, mismatch_path = self._patch_paths(tmp)
             self._write_index(index_path, [self._make_index_entry("Alpha", "alpha")])
             self._write_mismatch(mismatch_path, ["alpha"])
 
-            result = main._find_vanished_to_clean()
+            result = main._vanished_in_host_report()
             self.assertEqual(result, {"alpha": "Alpha"})
 
     def test_vanished_skipped_when_not_unanimous(self):
         with tempfile.TemporaryDirectory(prefix="bs_vanished_") as tmp:
-            index_path, mismatch_path, _ = self._patch_paths(tmp)
+            index_path, mismatch_path = self._patch_paths(tmp)
             self._write_index(index_path, [self._make_index_entry("Alpha", "alpha")])
             report = {
                 "summary": {"added": 0, "removed": 1, "changed": 0, "unchanged": 0, "total": 1},
@@ -106,87 +98,42 @@ class VanishedCleanupTests(unittest.TestCase):
             with open(mismatch_path, "w", encoding="utf-8") as f:
                 json.dump(report, f)
 
-            result = main._find_vanished_to_clean()
+            result = main._vanished_in_host_report()
             self.assertEqual(result, {})
 
-    def test_ignored_slugs_are_excluded(self):
+    def test_what_the_last_run_read_is_not_reported(self):
         with tempfile.TemporaryDirectory(prefix="bs_vanished_") as tmp:
-            index_path, mismatch_path, _ = self._patch_paths(tmp)
+            index_path, mismatch_path = self._patch_paths(tmp)
             self._write_index(index_path, [self._make_index_entry("Alpha", "alpha")])
             self._write_mismatch(mismatch_path, ["alpha"])
 
-            result = main._find_vanished_to_clean(ignored={"alpha"})
-            self.assertEqual(result, {})
+            self.assertEqual(main._vanished_in_host_report(seen_slugs={"ALPHA"}), {})
 
-    def test_prompt_decline_leaves_index_unchanged(self):
+    def test_the_notice_names_the_count_and_the_way_to_settle_it(self):
         with tempfile.TemporaryDirectory(prefix="bs_vanished_") as tmp:
-            index_path, mismatch_path, _ = self._patch_paths(tmp)
+            index_path, mismatch_path = self._patch_paths(tmp)
             self._write_index(index_path, [self._make_index_entry("Alpha", "alpha")])
             self._write_mismatch(mismatch_path, ["alpha"])
 
-            # The prompt now runs the vanished/new decision table, so "k"
-            # answers the table's per-row question (keep) and "n" its
-            # follow-up about silencing the entry (no).
-            with patch("builtins.input", return_value="k"), _quiet():
-                removed = main._prompt_clean_vanished()
-
-            self.assertFalse(removed)
-            with open(index_path, encoding="utf-8") as f:
-                data = json.load(f)
-            self.assertEqual(len(data), 1)
-            self.assertEqual(data[0]["title"], "Alpha")
-
-    def test_prompt_ignore_persists_slug(self):
-        with tempfile.TemporaryDirectory(prefix="bs_vanished_") as tmp:
-            index_path, mismatch_path, ignored_path = self._patch_paths(tmp)
-            self._write_index(index_path, [self._make_index_entry("Alpha", "alpha")])
-            self._write_mismatch(mismatch_path, ["alpha"])
-
-            # Keep the entry in the table, then accept the offer to stop
-            # reporting it.
-            with patch("builtins.input", side_effect=["k", "y"]), _quiet():
-                removed = main._prompt_clean_vanished()
-
-            self.assertFalse(removed)
-            with open(ignored_path, encoding="utf-8") as f:
-                ignored = json.load(f)
-            self.assertEqual(ignored, {"slugs": ["alpha"]})
-
-    def test_prompt_confirm_removes_vanished(self):
-        with tempfile.TemporaryDirectory(prefix="bs_vanished_") as tmp:
-            index_path, mismatch_path, _ = self._patch_paths(tmp)
-            self._write_index(
-                index_path,
-                [
-                    self._make_index_entry("Alpha", "alpha"),
-                    self._make_index_entry("Beta", "beta"),
-                ],
-            )
-            self._write_mismatch(mismatch_path, ["alpha"])
-
-            # The table deletes on "d" and then asks for a y/n confirmation;
-            # "y" alone is no longer a row action, and would re-prompt forever.
-            with patch("builtins.input", side_effect=["d", "y"]), _quiet():
-                removed = main._prompt_clean_vanished()
-
-            self.assertTrue(removed)
-            with open(index_path, encoding="utf-8") as f:
-                data = json.load(f)
-            titles = {entry["title"] for entry in data}
-            self.assertEqual(titles, {"Beta"})
-
-    def test_notify_at_startup_prints_warning(self):
-        with tempfile.TemporaryDirectory(prefix="bs_vanished_") as tmp:
-            index_path, mismatch_path, _ = self._patch_paths(tmp)
-            self._write_index(index_path, [self._make_index_entry("Alpha", "alpha")])
-            self._write_mismatch(mismatch_path, ["alpha"])
-
-            with patch("builtins.print") as mock_print:
+            out = io.StringIO()
+            no_prompt = patch("builtins.input", side_effect=AssertionError("the notice must not ask anything"))
+            with no_prompt, contextlib.redirect_stdout(out):
                 main._notify_vanished_at_startup()
 
-            printed = " ".join(str(call.args[0]) for call in mock_print.call_args_list)
-            self.assertIn("1 series", printed)
-            self.assertIn("not on any reachable host", printed)
+            self.assertIn("1 series in the index are not on the site", out.getvalue())
+            self.assertIn("option 1 or 2", out.getvalue())
+            with open(index_path, encoding="utf-8") as f:
+                self.assertEqual([e["title"] for e in json.load(f)], ["Alpha"])
+
+    def test_nothing_to_report_prints_nothing(self):
+        with tempfile.TemporaryDirectory(prefix="bs_vanished_") as tmp:
+            index_path, _mismatch_path = self._patch_paths(tmp)
+            self._write_index(index_path, [self._make_index_entry("Alpha", "alpha")])
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                main._notify_vanished_at_startup()
+            self.assertEqual(out.getvalue(), "")
 
 
 if __name__ == "__main__":

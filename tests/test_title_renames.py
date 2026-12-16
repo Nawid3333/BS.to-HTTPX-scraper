@@ -5,14 +5,16 @@ On the sibling s.to scraper, the site corrected "Die Minverva-Akademie" to
 den Toten" without touching either link. Keyed by title, the next full scrape
 read each as a brand-new series and added it beside the old entry, so the
 index held three links twice and only the duplicate-slug check at startup
-noticed. The save now asks about each rename before anything is diffed; this
-scraper keys its index the same way, so it gets the same guard.
+noticed. The save now lists each rename on its site-changes screen, before
+anything is diffed; this scraper keys its index the same way, so it gets the
+same guard.
 """
 
 from __future__ import annotations
 
 import json
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from src import index_manager as im
@@ -37,7 +39,7 @@ def _read(path):
 
 
 class _Answers:
-    """Answer the rename prompt with *rename* and the final save with *save*."""
+    """Answer the site-changes screen with *rename* and the final save with *save*."""
 
     def __init__(self, rename="y", save="y"):
         self.rename = rename
@@ -46,7 +48,7 @@ class _Answers:
 
     def __call__(self, prompt=""):
         self.asked.append(prompt)
-        return self.rename if "Rename" in prompt else self.save
+        return self.rename if "Apply to the index" in prompt else self.save
 
 
 class FindRenamesTests(unittest.TestCase):
@@ -127,15 +129,26 @@ class SaveTests(unittest.TestCase):
                 self._save(_Answers(rename=answer))
                 self.assertEqual(_read(self.path), before)
 
-    def test_discarding_the_save_leaves_the_loaded_index_alone(self):
-        self.assertFalse(self._save(_Answers(save="n")))
-        self.assertIn("Kein Frieden den Toten", self.manager.series_index)
-        self.assertEqual(self.manager.series_index["Kein Frieden den Toten"]["title"], "Kein Frieden den Toten")
+    def test_an_approved_rename_holds_when_the_rest_of_the_save_is_declined(self):
+        """The screen's y is written at once; the later save covers only the rest."""
+        newer = series("Kein Friede den Toten", slug="kein-frieden-den-toten", watched=7)
+        self.assertFalse(self._save(_Answers(save="n"), scraped=[newer]))
+        entry = next(e for e in _read(self.path) if e["title"] == "Kein Friede den Toten")
+        self.assertEqual(entry["watched_episodes"], 5)
+        self.assertEqual(self.manager.series_index["Kein Friede den Toten"]["title"], "Kein Friede den Toten")
 
-    def test_each_rename_is_asked_about_on_its_own(self):
+    def test_every_rename_is_on_one_screen_with_one_answer(self):
+        second = series("Die Minerva-Akademie", slug="die-minverva-akademie")
+        indexed = [*_read(self.path), series("Die Minverva-Akademie", slug="die-minverva-akademie")]
+        write_index(indexed, Path(self.path).parent)
+        self.manager = im.IndexManager(self.path)
         answers = _Answers()
-        self._save(answers)
-        self.assertEqual(sum("Rename" in p for p in answers.asked), 1)
+        self._save(answers, scraped=[self.renamed, second])
+        self.assertEqual(sum("Apply to the index" in p for p in answers.asked), 1)
+        self.assertEqual(
+            sorted(e["title"] for e in _read(self.path)),
+            ["After", "Before", "Die Minerva-Akademie", "Kein Friede den Toten"],
+        )
 
 
 if __name__ == "__main__":

@@ -40,10 +40,11 @@ if str(REPO_ROOT) not in sys.path:
 
 import config.config as cfg  # noqa: E402
 import main  # noqa: E402
-from src.index_manager import IndexManager, _extract_slug, show_vanished_series  # noqa: E402
+from src import index_manager as im  # noqa: E402
+from src.index_manager import IndexManager, _extract_slug  # noqa: E402
 from src.scraper import BsToScraper  # noqa: E402
 from src.slug import slug_key, slug_keys  # noqa: E402
-from tests._support import captured_output, scripted_input  # noqa: E402
+from tests._support import captured_output  # noqa: E402
 
 # The exact pair from the incident: same series, two spellings, both real.
 INDEX_SPELLING = "Dark%20Matter"
@@ -230,7 +231,7 @@ class VanishedCleanupLoopTests(unittest.TestCase):
             )
             self._write_report(tmp, idx_mgr, slug_keys(["alpha", SITE_SPELLING, "die-flodders-2026"]), 3)
 
-            self.assertEqual(main._find_vanished_to_clean(idx_mgr), {})
+            self.assertEqual(main._vanished_in_host_report(idx_mgr), {})
 
     def test_a_series_the_scrape_just_saw_is_not_vanished(self):
         """The report is written at startup; a later scrape outranks it."""
@@ -238,126 +239,21 @@ class VanishedCleanupLoopTests(unittest.TestCase):
             _index_path, idx_mgr = self._setup(tmp, [_index_entry("Alpha", "alpha")])
             self._write_report(tmp, idx_mgr, slug_keys(["beta", "gamma"]), 2)
 
-            self.assertEqual(main._find_vanished_to_clean(idx_mgr), {"alpha": "Alpha"})
-            self.assertEqual(main._find_vanished_to_clean(idx_mgr, seen_slugs={"alpha"}), {})
-            self.assertEqual(main._find_vanished_to_clean(idx_mgr, seen_slugs={"ALPHA"}), {})
+            self.assertEqual(main._vanished_in_host_report(idx_mgr), {"alpha": "Alpha"})
+            self.assertEqual(main._vanished_in_host_report(idx_mgr, seen_slugs={"alpha"}), {})
+            self.assertEqual(main._vanished_in_host_report(idx_mgr, seen_slugs={"ALPHA"}), {})
 
     def test_scrape_time_check_agrees_with_the_report(self):
-        """show_vanished_series and the host probe must not disagree."""
-        index = {
-            "Alpha": _index_entry("Alpha", "alpha"),
-            "Dark Matter": _index_entry("Dark Matter", INDEX_SPELLING),
-        }
-        discovered = {main._extract_slug(_site_entry("x", s)) for s in ("alpha", SITE_SPELLING)}
-        with captured_output() as out:
-            kept = show_vanished_series(index, discovered, "new_only")
-        self.assertEqual(kept, [])
-        self.assertNotIn("NOT found", out.getvalue())
-
-
-class CleanupPromptTests(unittest.TestCase):
-    """The prompt itself: it shows the decision table, and keeps by default."""
-
-    def _setup(self, tmp: str):
-        index_path = os.path.join(tmp, "series_index.json")
-        Path(index_path).write_text(
-            json.dumps([_index_entry("Alpha", "alpha"), _index_entry("Gone", "gone")]), encoding="utf-8"
-        )
-        patches = [
-            patch.object(cfg, "SERIES_INDEX_FILE", index_path),
-            patch.object(cfg, "DATA_DIR", tmp),
-            patch.object(main, "SERIES_INDEX_FILE", index_path),
-            patch.object(main, "DATA_DIR", tmp),
-        ]
-        for p in patches:
-            p.start()
-        self.addCleanup(lambda: [p.stop() for p in patches])
-        idx_mgr = IndexManager(index_path)
-        hosts = []
-        for host in ("https://burningseries.ac", "https://burningseries.cx"):
-            _c, _t, entry = main._cross_check_index(
-                BsToScraper(), host, 1, idx_mgr=idx_mgr, site_slugs=slug_keys(["alpha"])
+        """The save's site-changes check and the host probe must not disagree."""
+        with tempfile.TemporaryDirectory(prefix="bs_slug_") as tmp:
+            _index_path, idx_mgr = self._setup(
+                tmp, [_index_entry("Alpha", "alpha"), _index_entry("Dark Matter", INDEX_SPELLING)]
             )
-            hosts.append(entry)
-        with captured_output():
-            main._save_combined_mismatch_report(os.path.join(tmp, "mismatch_report.json"), idx_mgr, hosts)
-        return index_path, idx_mgr
-
-    def _titles(self, index_path: str) -> set[str]:
-        with open(index_path, encoding="utf-8") as f:
-            return {entry["title"] for entry in json.load(f)}
-
-    def test_the_decision_table_is_shown(self):
-        with tempfile.TemporaryDirectory(prefix="bs_slug_") as tmp:
-            index_path, idx_mgr = self._setup(tmp)
-            with scripted_input("k", "n", default="n"), captured_output() as out:
-                removed = main._prompt_clean_vanished(idx_mgr)
-            printed = out.getvalue()
-
-            self.assertFalse(removed)
-            self.assertIn("Old (index)", printed)
-            self.assertIn("New (site)", printed)
-            self.assertEqual(self._titles(index_path), {"Alpha", "Gone"})
-
-    def test_confirmed_deletion_removes_only_that_entry(self):
-        with tempfile.TemporaryDirectory(prefix="bs_slug_") as tmp:
-            index_path, idx_mgr = self._setup(tmp)
-            # "d" selects delete in the table, "y" confirms it; bare "y" is
-            # not a row action any more and would re-prompt forever.
-            with scripted_input("d", "y", default="n"), captured_output():
-                removed = main._prompt_clean_vanished(idx_mgr)
-
-            self.assertTrue(removed)
-            self.assertEqual(self._titles(index_path), {"Alpha"})
-
-    def test_keeping_can_silence_future_reports(self):
-        with tempfile.TemporaryDirectory(prefix="bs_slug_") as tmp:
-            index_path, idx_mgr = self._setup(tmp)
-            with scripted_input("k", "y", default="n"), captured_output():
-                main._prompt_clean_vanished(idx_mgr)
-
-            with open(os.path.join(tmp, "ignored_vanished.json"), encoding="utf-8") as f:
-                self.assertEqual(json.load(f), {"slugs": ["gone"]})
-            self.assertEqual(self._titles(index_path), {"Alpha", "Gone"})
-            self.assertEqual(main._find_vanished_to_clean(idx_mgr), {})
-
-    def test_closed_stdin_keeps_everything(self):
-        """An unattended run must not spin on the prompt, or delete on silence."""
-
-        def eof(_prompt=""):
-            raise EOFError
-
-        with tempfile.TemporaryDirectory(prefix="bs_slug_") as tmp:
-            index_path, idx_mgr = self._setup(tmp)
-            with patch("builtins.input", eof), captured_output():
-                removed = main._prompt_clean_vanished(idx_mgr)
-
-            self.assertFalse(removed)
-            self.assertEqual(self._titles(index_path), {"Alpha", "Gone"})
-
-    def test_the_ignore_list_is_written_atomically(self):
-        """A plain open("w") emptied the file first; a crash then lost every slug in it."""
-        with tempfile.TemporaryDirectory(prefix="bs_slug_") as tmp:
-            _index_path, idx_mgr = self._setup(tmp)
-            with (
-                patch.object(main, "atomic_write_json", wraps=main.atomic_write_json) as writer,
-                patch("builtins.input", side_effect=["k", "y"]),
-                captured_output(),
-            ):
-                main._prompt_clean_vanished(idx_mgr)
-            writer.assert_called_once()
-            self.assertEqual(writer.call_args[0][0], os.path.join(tmp, "ignored_vanished.json"))
-
-    def test_an_unreadable_ignore_list_is_not_written_over(self):
-        """Read as empty and saved back, it used to lose every slug it held."""
-        with tempfile.TemporaryDirectory(prefix="bs_slug_") as tmp:
-            _index_path, idx_mgr = self._setup(tmp)
-            ignored = os.path.join(tmp, "ignored_vanished.json")
-            Path(ignored).write_text('{"slugs": ["older-one", "older-two"', encoding="utf-8")
-            with patch("builtins.input", side_effect=["k", "y"]), captured_output() as out:
-                main._prompt_clean_vanished(idx_mgr)
-            self.assertEqual(Path(ignored).read_text(encoding="utf-8"), '{"slugs": ["older-one", "older-two"')
-            self.assertIn("could not be read", out.getvalue())
+            discovered = {main._extract_slug(_site_entry("x", s)) for s in ("alpha", SITE_SPELLING)}
+            with captured_output() as out:
+                settled, outcome = im._review_site_changes(idx_mgr, [], catalogue_slugs=discovered)
+        self.assertEqual((settled, outcome), (set(), "none"))
+        self.assertIn("in sync", out.getvalue())
 
 
 class IndexSlugReportOrderTests(unittest.TestCase):

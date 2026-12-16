@@ -1,23 +1,21 @@
-"""Which vanished-entry decision _run_scrape_and_save offers, and when.
+"""What _run_scrape_and_save hands the save, and when it only gives notice.
 
-Two things can happen to the startup mismatch report at the end of a run:
+Only a run that read the site's full list can tell which indexed series are
+gone from the site, so only such a run passes that list (catalogue_slugs) to
+the save, whose site-changes screen lists the gone series with the new ones:
 
-  * a catalogued run has already put every one of its entries through
-    show_vanished_series' decision table, so asking again asks the same
-    question twice -- it must stay quiet;
-  * a run that fetched no catalogue at all has no evidence to delete on, so
-    it may only report what is flagged.
+  * a full or new-only run passes its list -- even when it scraped nothing,
+    because a new-only run with no new series still has to say whether the
+    index and the site are in sync, and offer what is gone;
+  * a run that fetched no list passes none, and afterwards only repeats the
+    startup report's notice -- minus what it just scraped.
 
-bs.to tracks no subscription or watchlist state, so its scope is always
-"all" or "new_only" -- both of which prompt in the table above. The
-report-driven prompt is therefore dormant here; it is kept because the
-sibling scrapers reach it through their account scopes. That dormancy is
-pinned below rather than left as a comment, so a future account scope that
-re-activates the branch shows up as a failing test rather than a surprise.
+bs.to tracks no subscription or watchlist state, so it has no account-page
+runs, which the sibling scrapers do not judge anything gone from either.
 
-The assertions are on which branch the function chose, not on what the
-collaborators did with it -- that is control flow this function owns, so
-stubbing the collaborators does not hollow the test out.
+The assertions are on what the function chose, not on what the collaborators
+did with it -- that is control flow this function owns, so stubbing the
+collaborators does not hollow the test out.
 
 Run with:  python -m unittest discover -s tests
 """
@@ -59,18 +57,10 @@ class FakeScraper:
     def clear_checkpoint(self):
         pass
 
-    def get_series_slug_from_url(self, url):
-        if not url:
-            return "unknown"
-        return url.rstrip("/").split("/")[-1] or "unknown"
-
 
 class FakeIndexManager:
     def __init__(self, _path=None):
         self.series_index = {}
-
-    def load_index(self):
-        pass
 
 
 class _GatingTest(unittest.TestCase):
@@ -78,17 +68,13 @@ class _GatingTest(unittest.TestCase):
         self.scraped = [entry("alpha")]
         self.catalogue = [entry("alpha"), entry("beta")]
 
-        self.show_vanished = mock.MagicMock(return_value=[])
-        self.prompt_clean = mock.MagicMock(return_value=False)
+        # bs.to's save returns (saved, changes), not a single value.
+        self.save = mock.MagicMock(return_value=(True, {}))
         self.notify = mock.MagicMock()
-
         patches = {
             "IndexManager": FakeIndexManager,
-            "show_vanished_series": self.show_vanished,
-            "_prompt_clean_vanished": self.prompt_clean,
             "_notify_vanished_at_startup": self.notify,
-            # bs.to's confirm step returns (saved, changes), not a single value.
-            "confirm_and_save_changes": mock.MagicMock(return_value=(True, {})),
+            "confirm_and_save_changes": self.save,
             "print_scraped_series_status": mock.MagicMock(),
             "ACTIVE_SITE_URL": HOST,
         }
@@ -98,89 +84,84 @@ class _GatingTest(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def run_scrape(self, *, catalogue=True, run_kwargs=None):
-        """Drive one run and return the fake scraper it used."""
+        """Drive one run; return what it printed."""
         scraper = FakeScraper(self.scraped, self.catalogue if catalogue else None)
-        with mock.patch.object(main, "BsToScraper", lambda: scraper), redirect_stdout(StringIO()):
+        out = StringIO()
+        with mock.patch.object(main, "BsToScraper", lambda: scraper), redirect_stdout(out):
             main._run_scrape_and_save(
                 run_kwargs=run_kwargs or {},
                 description="test run",
                 success_msg="done",
                 no_data_msg="nothing",
             )
-        return scraper
+        self.scraper = scraper
+        return out.getvalue()
+
+    @property
+    def passed_catalogue(self):
+        return self.save.call_args.kwargs["catalogue_slugs"]
 
 
 class FullCatalogueRunTests(_GatingTest):
-    """scope "all": the scrape-time table already asked. Do not ask again."""
-
-    def test_the_scrape_time_table_runs(self):
+    def test_the_save_is_given_the_sites_list_not_the_scraped_subset(self):
+        """Anything indexed but absent from the list is what "gone" means."""
         self.run_scrape()
-        self.show_vanished.assert_called_once()
+        self.assertEqual(self.passed_catalogue, {"alpha", "beta"})
 
-    def test_the_report_driven_prompt_does_not_run_again(self):
-        """The whole point: one vanished decision per run, not two."""
+    def test_the_save_can_check_gone_pages_with_this_runs_scraper(self):
         self.run_scrape()
-        self.prompt_clean.assert_not_called()
+        self.assertIs(self.save.call_args.kwargs["scraper"], self.scraper)
 
-    def test_no_notification_either(self):
+    def test_no_notice_afterwards(self):
+        """The screen already listed what is gone; the notice would repeat it."""
         self.run_scrape()
         self.notify.assert_not_called()
 
-    def test_the_table_is_given_the_catalogue_not_the_scraped_subset(self):
-        """Anything indexed but absent from the catalogue is what "vanished" means."""
-        self.run_scrape()
-        self.assertEqual(self.show_vanished.call_args.args[1], {"alpha", "beta"})
-
-    def test_the_scope_is_all(self):
-        self.run_scrape()
-        self.assertEqual(self.show_vanished.call_args.args[2], "all")
-
 
 class NewOnlyRunTests(_GatingTest):
-    """scope "new_only" prompts in the same table, so it is equally covered."""
-
-    def test_the_scope_follows_the_run_kind(self):
+    def test_the_save_is_given_the_sites_list(self):
         self.run_scrape(run_kwargs={"new_only": True})
-        self.assertEqual(self.show_vanished.call_args.args[2], "new_only")
+        self.assertEqual(self.passed_catalogue, {"alpha", "beta"})
 
-    def test_the_report_driven_prompt_does_not_run_again(self):
-        self.run_scrape(run_kwargs={"new_only": True})
-        self.prompt_clean.assert_not_called()
+    def test_nothing_new_still_goes_to_the_save_and_is_no_warning(self):
+        """No new series means the index is in sync, not that something failed."""
+        self.scraped = []
+        out = self.run_scrape(run_kwargs={"new_only": True})
+        self.save.assert_called_once()
+        self.assertEqual(self.passed_catalogue, {"alpha", "beta"})
+        self.assertNotIn("⚠ nothing", out)
+        self.assertNotIn("✓ done", out)
 
 
 class TargetedRunTests(_GatingTest):
-    """No catalogue was fetched, so there is no evidence to delete on."""
+    """No list was fetched, so there is no evidence of anything gone."""
 
-    def test_the_scrape_time_table_is_skipped(self):
+    def test_no_list_is_passed(self):
         self.run_scrape(catalogue=False)
-        self.show_vanished.assert_not_called()
+        self.assertIsNone(self.passed_catalogue)
 
     def test_the_user_is_notified_rather_than_prompted(self):
         self.run_scrape(catalogue=False, run_kwargs={"url_list": [f"{HOST}{SLUG_PREFIX}/alpha"]})
         self.notify.assert_called_once()
-        self.prompt_clean.assert_not_called()
 
     def test_what_the_run_just_scraped_counts_as_alive(self):
         """A freshly scraped entry must not be reported vanished by a stale report."""
         self.run_scrape(catalogue=False)
         self.assertEqual(self.notify.call_args.kwargs["seen_slugs"], {"alpha"})
 
+    def test_a_run_that_read_nothing_says_so(self):
+        self.scraped = []
+        out = self.run_scrape(catalogue=False)
+        self.save.assert_not_called()
+        self.assertIn("⚠ nothing", out)
 
-class DormantPromptTests(_GatingTest):
-    """bs.to has no account scope, so the report-driven prompt never fires.
 
-    If bs.to ever gains a scope whose table is informational only, this test
-    starts failing -- which is the point. It says "currently unreachable",
-    not "must stay unreachable".
-    """
-
-    def test_no_run_shape_reaches_the_report_driven_prompt(self):
-        for kwargs in ({}, {"new_only": True}, {"url_list": ["x"]}, {"retry_failed": True}):
-            for catalogue in (True, False):
-                with self.subTest(run_kwargs=kwargs, catalogue=catalogue):
-                    self.prompt_clean.reset_mock()
-                    self.run_scrape(catalogue=catalogue, run_kwargs=kwargs)
-                    self.prompt_clean.assert_not_called()
+class DeclinedSaveTests(_GatingTest):
+    def test_no_success_message_and_no_notice(self):
+        self.save.return_value = (False, None)
+        out = self.run_scrape(catalogue=False)
+        self.assertNotIn("✓ done", out)
+        self.notify.assert_not_called()
 
 
 if __name__ == "__main__":

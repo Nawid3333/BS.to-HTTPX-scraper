@@ -27,12 +27,11 @@ from pathlib import Path
 import pytest
 
 from src.index_manager import (
-    _detect_episode_count_mismatches,
-    detect_changes,
-    get_episode_counts,
+    _merge_series_data as _build_merged_data,
 )
 from src.index_manager import (
-    _merge_series_data as _build_merged_data,
+    detect_changes,
+    get_episode_counts,
 )
 from src.scraper import (
     _check_error_page,
@@ -175,13 +174,6 @@ def test_change_detection_over_a_full_index(bench):
     old = _index(300)
     new = _index(300)
     bench("detect_changes/300_series", lambda: detect_changes(old, new), repeats=3)
-
-
-@pytest.mark.benchmark
-def test_episode_count_mismatch_scan(bench):
-    old = _index(300)
-    new = _index(300)
-    bench("mismatch_scan/300_series", lambda: _detect_episode_count_mismatches(old, new), repeats=3)
 
 
 @pytest.mark.benchmark

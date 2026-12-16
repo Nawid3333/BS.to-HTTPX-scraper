@@ -3,8 +3,8 @@
 Every y/n prompt used to read anything but "y" as no. Typing "sy" at "Add these
 new series to the index?" declined them, the run found nothing left to save,
 and the user was back at the main menu with the scrape thrown away. Menus did
-the same with other fallbacks: a typo at the integrity dialog proceeded with
-the merge, and a missing file at "batch add" went back to the main menu.
+the same with other fallbacks: a missing file at "batch add" went back to the
+main menu.
 
 term.confirm and term.ask now take only what the prompt shows -- y or n in
 either case, or a listed option -- and ask again on anything else. There are
@@ -167,48 +167,41 @@ class AskTests(unittest.TestCase):
 class PromptSiteTests(unittest.TestCase):
     """A typo followed by the right answer does what the right answer says."""
 
-    def test_a_typo_at_the_new_series_prompt_is_asked_again(self):
-        # The exact incident: "sy" there used to decline the new series.
-        for then, expected in (("y", True), ("n", False)):
-            with self.subTest(then=then):
-                changes = im.detect_changes({}, {})
-                changes["new_series"] = ["A"]
-                script = _Script("sy", then)
-                with mock.patch("builtins.input", script), captured_output():
-                    allowed = im._prompt_watch_status_changes(changes, {"A": series("A")})
-                self.assertIs(allowed["new_series"], expected)
-                self.assertEqual(len(script.asked), 2)
+    def _save(self, scraped, script, index=None):
+        path = write_index(index or [series("Kept", slug="kept")])
+        manager = im.IndexManager(path)
+        with (
+            mock.patch.object(im, "_prompt_watch_status_changes", return_value=dict(ALLOW_EVERYTHING)),
+            mock.patch("builtins.input", script),
+            captured_output(),
+        ):
+            im.confirm_and_save_changes(scraped, "test", manager)
+        with open(path, encoding="utf-8") as f:
+            return {e["title"]: e for e in json.load(f)}
 
-    def test_a_typo_at_the_save_prompt_is_asked_again(self):
+    def test_a_typo_at_the_site_changes_prompt_is_asked_again(self):
+        # The exact incident, at the prompt that now adds new series: "sy"
+        # used to decline them.
         for then, saved in (("y", ["Added", "Kept"]), ("n", ["Kept"])):
             with self.subTest(then=then):
-                path = write_index([series("Kept", slug="kept")])
-                manager = im.IndexManager(path)
-                with (
-                    mock.patch.object(im, "_prompt_watch_status_changes", return_value=dict(ALLOW_EVERYTHING)),
-                    mock.patch("builtins.input", _Script("sy", then)),
-                    captured_output(),
-                ):
-                    im.confirm_and_save_changes(
-                        [series("Kept", slug="kept"), series("Added", slug="added")], "test", index_manager=manager
-                    )
-                with open(path, encoding="utf-8") as f:
-                    self.assertEqual(sorted(e["title"] for e in json.load(f)), saved)
+                script = _Script("sy", then)
+                on_disk = self._save([series("Kept", slug="kept"), series("Added", slug="added")], script)
+                self.assertEqual(sorted(on_disk), saved)
+                self.assertEqual(len(script.asked), 2)
 
-    def test_a_typo_at_the_rename_prompt_is_asked_again(self):
-        old = im._key_series([series("Old Name", slug="same")])
-        new = im._key_series([series("New Name", slug="same")])
-        with mock.patch("builtins.input", _Script("sy", "y")), captured_output():
-            renamed = im._prompt_title_renames(im._find_title_renames(old, new), old, new)
-        self.assertEqual(renamed, [("Old Name", "New Name")])
-        self.assertEqual(list(old), ["New Name"])
-
-    def test_enter_is_not_keep_in_the_vanished_table(self):
-        vanished = [("Gone", "not found", series("Gone", slug="gone")["url"])]
-        script = _Script("", "k")
-        with mock.patch("builtins.input", script), captured_output():
-            self.assertEqual(im._prompt_vanished_table(vanished, {}, {}), [])
+    def test_enter_is_not_an_answer_on_the_site_changes_screen(self):
+        script = _Script("", "n")
+        on_disk = self._save([series("Kept", slug="kept"), series("Added", slug="added")], script)
+        self.assertEqual(sorted(on_disk), ["Kept"])
         self.assertEqual(len(script.asked), 2)
+
+    def test_a_typo_at_the_save_prompt_is_asked_again(self):
+        for then, watched in (("y", 2), ("n", 0)):
+            with self.subTest(then=then):
+                script = _Script("sy", then)
+                on_disk = self._save([series("Kept", slug="kept", watched=2)], script)
+                self.assertEqual(on_disk["Kept"]["watched_episodes"], watched)
+                self.assertEqual(len(script.asked), 2)
 
 
 class BatchAddPromptTests(unittest.TestCase):
