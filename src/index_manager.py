@@ -1014,8 +1014,14 @@ def _cascade_declined_new_content(changes, allowed):
 def _prompt_watch_status_changes(  # pylint: disable=too-many-branches
     changes,
     new_dict,
+    *,
+    confirmed=False,
 ):
     """Prompt the user to confirm each category of change before it applies.
+
+    confirmed: a second read of the site agreed with every change listed
+    (_confirm_by_second_read); the prompts say so, and name what is gone as
+    gone from the site rather than only missing from this scrape.
 
     Returns an `allowed` dict, the same shape the sibling scrapers use, so
     the three projects gate changes identically. Deletions default to False:
@@ -1041,7 +1047,12 @@ def _prompt_watch_status_changes(  # pylint: disable=too-many-branches
         "season_remove": False,
     }
 
-    def _show_and_confirm(header, items, formatter, prompt_text, note="(manual confirmation required)"):
+    def noted(text):
+        return f"(confirmed by a second read of the site · {text})" if confirmed else f"({text})"
+
+    required = noted("manual confirmation required")
+
+    def _show_and_confirm(header, items, formatter, prompt_text, note=required):
         print(f"\n{header}")
         print(f"   {note}")
         print("\n" + "-" * 70)
@@ -1098,7 +1109,7 @@ def _prompt_watch_status_changes(  # pylint: disable=too-many-branches
             list(grouped.items()),
             _fmt_watched,
             "Allow these episodes to be marked as WATCHED?",
-            note="(manual confirmation required for all watched changes)",
+            note=noted("manual confirmation required for all watched changes"),
         ):
             allowed["watched"] = True
             logger.info("User allowed watched changes.")
@@ -1129,7 +1140,7 @@ def _prompt_watch_status_changes(  # pylint: disable=too-many-branches
             list(grouped.items()),
             _fmt_unwatched,
             "Allow these episodes to be marked as UNWATCHED?",
-            note="(manual confirmation required for all unwatched changes)",
+            note=noted("manual confirmation required for all unwatched changes"),
         ):
             allowed["unwatched"] = True
             logger.info("User allowed unwatched changes.")
@@ -1145,8 +1156,9 @@ def _prompt_watch_status_changes(  # pylint: disable=too-many-branches
             f"  [-] {title} [{season}]: episode(s) {', '.join(nums)}"
             for (title, season), nums in sorted(grouped_removed.items())
         ]
+        where = "are gone from the site" if confirmed else "are in the index but NOT in this scrape"
         if _show_and_confirm(
-            f"[WARN] {len(changes['removed_episodes'])} episode(s) are in the index but NOT in this scrape",
+            f"[WARN] {len(changes['removed_episodes'])} episode(s) {where}",
             removed_ep_lines,
             lambda x: x,
             "DELETE these episodes from the index?",
@@ -1161,11 +1173,17 @@ def _prompt_watch_status_changes(  # pylint: disable=too-many-branches
         removed_season_lines = [
             f"  [-] {title}: season {season}" for title, season in sorted(changes["removed_seasons"])
         ]
+        where = "are gone from the site" if confirmed else "are in the index but NOT in this scrape"
         if _show_and_confirm(
-            f"[WARN] {len(changes['removed_seasons'])} season(s) are in the index but NOT in this scrape",
+            f"[WARN] {len(changes['removed_seasons'])} season(s) {where}",
             removed_season_lines,
             lambda x: x,
             "DELETE these whole seasons from the index?",
+            note=(
+                "(confirmed by a second read and by each season's own page · manual confirmation required)"
+                if confirmed
+                else "(manual confirmation required)"
+            ),
         ):
             allowed["season_remove"] = True
             logger.info("User allowed season removals.")
@@ -1652,6 +1670,230 @@ def _review_site_changes(index_manager, new_entries, catalogue_slugs=None, scrap
     return {id(entry) for entry in added.values()}, "applied"
 
 
+# ── Second read: a change counts only when two reads of the site agree ──────
+
+# Series fields a change can name. Each takes the first read's value only when
+# the second read gives the same one. bs.to records none of them (it has no
+# subscribe or watchlist feature); they are named so the three projects stay
+# alike.
+_SERIES_FIELDS = ("subscribed", "watchlist", "title_ger", "title_eng")
+
+# How the note of unconfirmed changes names each kind.
+_EPISODE_CHANGE_WORDS = {
+    "new_episodes": "new episode(s)",
+    "newly_watched": "now watched",
+    "newly_unwatched": "now unwatched",
+    "removed_episodes": "removed episode(s)",
+}
+_SERIES_CHANGE_WORDS = {
+    "newly_subscribed": "Sub ✗→✓",
+    "newly_unsubscribed": "Sub ✓→✗",
+    "watchlist_added": "WL ✗→✓",
+    "watchlist_removed": "WL ✓→✗",
+    "title_ger_changed": "German title",
+    "title_eng_changed": "English title",
+}
+
+
+def _change_count(changes):
+    """How many changes *changes* names for series the index holds; new series are settled before the diff."""
+    return sum(len(items) for category, items in changes.items() if category != "new_series")
+
+
+def _changed_series(changes, old_data):
+    """The keys of the indexed series that *changes* names, in report order."""
+    keys = set()
+    for category, items in changes.items():
+        if category == "new_series":
+            continue
+        keys.update(item[0] if isinstance(item, tuple) else item for item in items)
+    return sorted((key for key in keys if key in old_data), key=_report_order)
+
+
+def _same_row(first, second):
+    """True when two reads show an episode the same way: both leave it out, or both list it, equally watched."""
+    if first is None or second is None:
+        return first is None and second is None
+    return bool(first.get("watched", False)) == bool(second.get("watched", False))
+
+
+def _agreed_season(old_season, first, second):
+    """One season as both reads agree on it, episode by episode; the index's row wherever they differ."""
+    old_eps = {str(ep.get("number")): ep for ep in (old_season or {}).get("episodes", [])}
+    first_eps = {str(ep.get("number")): ep for ep in first.get("episodes", [])}
+    second_eps = {str(ep.get("number")): ep for ep in second.get("episodes", [])}
+    episodes = []
+    for number in dict.fromkeys([*first_eps, *old_eps, *second_eps]):
+        row = first_eps.get(number)
+        if not _same_row(row, second_eps.get(number)):
+            row = old_eps.get(number)
+        if row is not None:
+            episodes.append(fast_copy(row))
+    episodes.sort(key=lambda e: (e.get("number") is None, e.get("number") or 0))
+    season_entry: dict = dict(first)
+    season_entry["episodes"] = episodes
+    sync_season_counts(season_entry)
+    return season_entry
+
+
+def _agreed_series(old_entry, first, second, season_pages=None):
+    """One series as two reads of it agree; the index's own state wherever they differ.
+
+    An episode keeps the first read's row when both reads list it equally
+    watched, and stays out when both leave it out; otherwise the index's row
+    stands, or no row where the index has none. A season both reads list is
+    rebuilt that way. A season only one read lists stays as the index has it.
+    A season both reads leave out goes only when its own page lists no
+    episodes either -- *season_pages* maps its label to that page's episode
+    count, None when the page could not tell -- and otherwise stays as the
+    index has it. Sub/WL and titles take the first read's value only when the
+    second read gives the same one.
+
+    Returns (entry, kept), kept mapping each season both reads left out but
+    its own page kept to that page's answer.
+    """
+    season_pages = season_pages or {}
+    old_seasons = {s.get("season"): s for s in old_entry.get("seasons", [])}
+    first_seasons = {s.get("season"): s for s in first.get("seasons", [])}
+    second_seasons = {s.get("season"): s for s in second.get("seasons", [])}
+    seasons = []
+    kept = {}
+    for label in dict.fromkeys([*first_seasons, *old_seasons, *second_seasons]):
+        if label in first_seasons and label in second_seasons:
+            seasons.append(_agreed_season(old_seasons.get(label), first_seasons[label], second_seasons[label]))
+        elif label not in old_seasons:
+            continue
+        elif label in first_seasons or label in second_seasons:
+            seasons.append(fast_copy(old_seasons[label]))
+        elif season_pages.get(label) != 0:
+            kept[label] = season_pages.get(label)
+            seasons.append(fast_copy(old_seasons[label]))
+    entry: dict = dict(first)
+    entry["seasons"] = seasons
+    for field in _SERIES_FIELDS:
+        if first.get(field) != second.get(field):
+            if field in old_entry:
+                entry[field] = old_entry[field]
+            else:
+                entry.pop(field, None)
+    total, watched = get_episode_counts(entry)
+    entry["total_seasons"] = len(seasons)
+    entry["total_episodes"] = total
+    entry["watched_episodes"] = watched
+    entry["unwatched_episodes"] = total - watched
+    return entry, kept
+
+
+def _unconfirmed_lines(before, after, kept_seasons, unread):
+    """One line per change *before* lists that *after* does not, grouped by series and season.
+
+    Changes of a series in *unread* are left out: that series gets its own
+    line elsewhere.
+    """
+    lines = []
+    grouped = defaultdict(list)
+    for category, words in _EPISODE_CHANGE_WORDS.items():
+        confirmed = set(after.get(category, []))
+        for title, label, number in before.get(category, []):
+            if (title, label, number) not in confirmed and title not in unread:
+                grouped[(title, label, words)].append(str(number))
+    for (title, label, words), numbers in sorted(grouped.items(), key=lambda kv: (_report_order(kv[0][0]), kv[0][1:])):
+        lines.append(f"    • {title} [{label}]: {words} {', '.join(numbers)}")
+    confirmed_seasons = set(after.get("removed_seasons", []))
+    for title, label in sorted(before.get("removed_seasons", []), key=lambda x: (_report_order(x[0]), x[1])):
+        if (title, label) in confirmed_seasons or title in unread:
+            continue
+        if (title, label) not in kept_seasons:
+            why = "the two reads disagree"
+        elif kept_seasons[(title, label)] is None:
+            why = "its own page could not be checked"
+        else:
+            why = f"its own page still lists {kept_seasons[(title, label)]} episode(s)"
+        lines.append(f"    • {title}: season {label} gone -- not confirmed, {why}")
+    for category, words in _SERIES_CHANGE_WORDS.items():
+        confirmed = set(after.get(category, []))
+        for item in before.get(category, []):
+            title = item[0] if isinstance(item, tuple) else item
+            if item not in confirmed and title not in unread:
+                lines.append(f"    • {title}: {words}")
+    return lines
+
+
+def _confirm_by_second_read(scraper, old_data, new_dict, changes):
+    """Read every changed series a second time; keep only the changes both reads agree on.
+
+    Returns (new_dict, changes, held). Without a scraper nothing can be read
+    again: the first read decides, as it always did, and held is None.
+    Otherwise every indexed series with a change is scraped once more
+    (scraper.read_again), every season from its own page, and rebuilt from
+    what the two reads agree on (_agreed_series); a season both reads leave
+    out is also read at its own address. A series the second read could not
+    read keeps the index's state entirely, and so does every series when the
+    second read cannot sign in. The changes are then detected afresh, so the
+    prompts list only confirmed ones; held is how many were not. Each is named
+    on screen -- or, when the second read failed outright, counted in one
+    line. Those stay as the index has them, and the next scrape looks at them
+    again.
+    """
+    keys = _changed_series(changes, old_data)
+    if scraper is None:
+        return new_dict, changes, None
+    if not keys:
+        return new_dict, changes, 0
+    before = _change_count(changes)
+    season_urls = {}
+    for title, label in changes.get("removed_seasons", []):
+        for old_season in old_data[title].get("seasons", []):
+            if old_season.get("season") == label and old_season.get("url"):
+                season_urls[(title, label)] = old_season["url"]
+    print(f"\n→ {len(keys)} series have changes; reading them a second time to confirm the changes...")
+    failure = None
+    try:
+        # asyncio.run: as in _gone_page_states, no event loop runs here.
+        results, pages = asyncio.run(
+            scraper.read_again([new_dict[key] for key in keys], sorted(set(season_urls.values())))
+        )
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning("Second read of %d changed series failed: %s", len(keys), exc)
+        failure = exc
+        results, pages = {}, {}
+    agreed = dict(new_dict)
+    unread = {}
+    kept_seasons = {}
+    for key in keys:
+        first = new_dict[key]
+        second = results.get(first.get("url") or first.get("link", ""))
+        if not second or second.get("_error"):
+            # Nothing of this series is confirmed: it stays out of the merge.
+            del agreed[key]
+            unread[key] = (second or {}).get("_error_reason") or "not read"
+            continue
+        labels = {label: pages.get(url) for (title, label), url in season_urls.items() if title == key}
+        agreed[key], kept = _agreed_series(old_data[key], first, second, labels)
+        kept_seasons.update({(key, label): count for label, count in kept.items()})
+    confirmed = detect_changes(old_data, agreed)
+    held = before - _change_count(confirmed)
+    logger.info("Second read: %d of %d change(s) confirmed, %d series not read", before - held, before, len(unread))
+    if failure is not None:
+        print(
+            f"  ✗ The second read failed ({failure}): no change could be confirmed. "
+            f"The index keeps all {before} as they are; the next scrape looks again."
+        )
+        return agreed, confirmed, held
+    print(f"  ✓ Confirmed by the second read: {before - held} of {before} change(s).")
+    lines = _unconfirmed_lines(changes, confirmed, kept_seasons, unread)
+    if lines:
+        print("\n  ⚠ Not confirmed -- kept as the index has them, looked at again next scrape:")
+        paginate_list(lines, lambda line: line)
+    if unread:
+        print(f"\n  ⚠ {len(unread)} series could not be read a second time -- their changes wait for the next scrape:")
+        paginate_list(
+            sorted(unread, key=_report_order),
+            lambda key: f"    • {key}  {new_dict[key].get('url') or new_dict[key].get('link', '')}  ({unread[key]})",
+        )
+    return agreed, confirmed, held
+
+
 def confirm_and_save_changes(new_data, description="data", index_manager=None, *, catalogue_slugs=None, scraper=None):
     """Settle what the site added, dropped and renamed, then confirm the rest by category, merge and save.
 
@@ -1668,7 +1910,9 @@ def confirm_and_save_changes(new_data, description="data", index_manager=None, *
     Args:
         catalogue_slugs: the slugs of the site's full series list, when this
             run fetched it. Only then can a series be found gone from the site.
-        scraper: this run's scraper, to read a gone series' own page once.
+        scraper: this run's scraper, to read a gone series' own page once and
+            to read every changed series a second time before its changes are
+            shown (_confirm_by_second_read). Without one the first read decides.
 
     Returns (saved: bool, changes: dict | None): saved is True when the
     changes were saved or there were none, False when they were declined or
@@ -1729,8 +1973,16 @@ def confirm_and_save_changes(new_data, description="data", index_manager=None, *
         {k: len(v) for k, v in changes.items()},
     )
 
+    # Nothing reaches a prompt on one read's word: every change is read a
+    # second time first, and only what both reads agree on is asked about.
+    new_dict, changes, held = _confirm_by_second_read(scraper, old_data, new_dict, changes)
+
     if sum(len(v) for v in changes.values()) == 0:
-        if outcome == "none":
+        if held:
+            print(
+                "\n→ Nothing confirmed to save; the changes the second read did not confirm wait for the next scrape."
+            )
+        elif outcome == "none":
             print(f"\n\u2713 {description} already up to date.")
         logger.info("No further changes to save for %s.", description)
         # A declined site-changes screen saved nothing, so the run does not
@@ -1744,7 +1996,7 @@ def confirm_and_save_changes(new_data, description="data", index_manager=None, *
         new_data=new_dict,
     )
 
-    allowed = _prompt_watch_status_changes(changes, new_dict)
+    allowed = _prompt_watch_status_changes(changes, new_dict, confirmed=held is not None)
 
     if not allowed.get("new_series", True):
         changes["new_series"] = []
