@@ -144,7 +144,7 @@ class SweepCase(unittest.TestCase):
         scraper = SCRAPER_CLS()
         outcomes = outcomes or {}
 
-        async def scrape(client, info):
+        async def scrape(client, info, **_kwargs):
             outcome = outcomes.get(info["url"], 12)
             if outcome == "raise":
                 raise ValueError("a page nothing could parse")
