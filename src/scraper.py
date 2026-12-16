@@ -106,14 +106,16 @@ _XP_ROWS_ANY_TR = f".//tr[{_hc('episode-row')}]"
 _XP_ROWS_ANY_EL = f".//*[{_hc('episode-row')}]"
 _XP_TABLE_EPISODES = f".//table[{_hc('episodes')}]"
 _XP_ANY_EPISODE_TABLE = f".//*[{_hc('episode-table')}] | .//table[{_hc('episodes')}]"
-# A row of an s.to-style episode table that carries an episode's own cells --
-# its number or a title -- whether or not it has the episode-row class the
-# row selectors key on. Every such row has to be read as an episode; see
-# _parse_episodes.
+# A row of an episode table, in either supported form, that carries an
+# episode's own cells -- its number or a title -- whether or not it has the
+# episode-row class the row selectors key on; and every data row (one with a
+# <td>) of a classic table.episodes. Every such row has to be read as an
+# episode; see _parse_episodes.
 _XP_EPISODE_LIKE_ROWS = (
-    f".//*[{_hc('episode-table')}]//tr[.//th[{_hc('episode-number-cell')}]"
+    f"(.//*[{_hc('episode-table')}] | .//table[{_hc('episodes')}])//tr[.//th[{_hc('episode-number-cell')}]"
     f" or .//*[{_hc('episode-title-ger')}] or .//*[{_hc('episode-title-eng')}]]"
 )
+_XP_CLASSIC_DATA_ROWS = f".//table[{_hc('episodes')}]//tr[td]"
 _XP_NUMBER_CELL = f".//th[{_hc('episode-number-cell')}]"
 _XP_TITLE_GER = f".//*[{_hc('episode-title-ger')}]"
 _XP_TITLE_ENG = f".//*[{_hc('episode-title-eng')}]"
@@ -675,23 +677,19 @@ def _parse_episodes(doc) -> list[dict] | None:
         # An empty or non-markup body is a failed fetch, not an empty season.
         return None
 
-    # Rows that look like episodes in an s.to-style table, matched by a row
-    # selector or not. A row the selectors miss is an episode this read would
-    # leave out, and a season read short shows up as episodes "gone from the
-    # site"; so a table holding more episode rows than were read is a parse
-    # failure. bs.to serves the classic table, where every row is read.
-    episode_like = len(doc.xpath(_XP_EPISODE_LIKE_ROWS))
+    # Rows that look like episodes, matched by a row selector or not, and
+    # every data row of a classic table -- of all of them, a second table's
+    # too. A row the selectors miss is an episode this read would leave out,
+    # and a season read short shows up as episodes "gone from the site"; so
+    # a page holding more episode rows than were read is a parse failure.
+    # Over every recorded fixture and live page the counts are equal.
+    episode_like = max(len(doc.xpath(_XP_EPISODE_LIKE_ROWS)), len(doc.xpath(_XP_CLASSIC_DATA_ROWS)))
 
     # Try modern selectors first
     rows = doc.xpath(_XP_ROWS_PRIMARY) or doc.xpath(_XP_ROWS_ANY_TR) or doc.xpath(_XP_ROWS_ANY_EL)
     if not rows:
         # Final fallback: classic bs.to table.episodes
         tables = doc.xpath(_XP_TABLE_EPISODES)
-        if len(tables) > 1:
-            # Only one table is read, so a second one's episodes would be
-            # left out. No recorded page has two.
-            logger.warning("%d episode tables on one season page - treating as a parse failure", len(tables))
-            return None
         if tables:
             rows = tables[0].xpath(".//tr")
 
@@ -880,6 +878,15 @@ _EPISODE_HREF_RE = re.compile(r"/?serie/[^/]+/(\d+)/\d+-")
 # The season a season address names: /serie/<slug>/<n>, with or without a
 # language after it (/serie/<slug>/<n>/de).
 _SEASON_IN_URL_RE = re.compile(r"/serie/[^/?#]+/(\d+)(?:[/?#]|$)")
+
+
+_SERIES_IN_URL_RE = re.compile(r"/serie/([^/?#]+)")
+
+
+def _series_in_url(url: str) -> str | None:
+    """The series an address names, by its slug case-blind, or None if it names none."""
+    m = _SERIES_IN_URL_RE.search(url or "")
+    return m.group(1).casefold() if m else None
 
 
 def _season_in_url(url: str) -> str | None:
@@ -3221,37 +3228,42 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         (see read_again): the season list on the series page can be short, and
         the season's own page is a separate answer. bs.to sends a season
         number it does not have to the series' first season (/serie/x/77/en
-        lands on /serie/x/1), so a page that lands on another season means no
-        episodes there, and so do an empty table, a 404/410 and the site's own
-        not-found page. A 5xx, a timeout, a page with no episode table or one
-        that lands on no season at all says nothing either way: None, and so
-        does an address that names no season.
+        lands on /serie/x/1), so a page of the same series that lands on
+        another season means no episodes there, and so does an empty table, and
+        so do a 404/410 and the site's own not-found page. A 5xx, a timeout, a
+        page with no episode table, one that lands on no season, and one that
+        lands on another series or off the site say nothing either way: None,
+        and so does an address that names no season.
         """
         wanted = _season_in_url(url)
-        if wanted is None:
+        series = _series_in_url(url)
+        if wanted is None or series is None:
             return None
         try:
             # On the active host: the stored address may name a mirror.
             resp = await self._get(client, f"{self.site_url.rstrip('/')}{urlparse(url).path}")
         except httpx.HTTPError:
             return None
+        landed_url = str(getattr(resp, "url", "") or "")
+        if landed_url and _series_in_url(landed_url) != series:
+            return None
         if resp.status_code in (404, 410):
             return 0
         if resp.status_code >= 400:
             return None
-        landed_url = str(getattr(resp, "url", "") or "")
+        doc = make_doc(resp.text)
+        if doc is None:
+            return None
+        # An error page says nothing about the season, wherever it was served.
+        error_code = _check_error_page(doc)
+        if error_code:
+            return 0 if error_code in _GONE_CODES else None
         if landed_url:
             landed = _season_in_url(landed_url)
             if landed is None:
                 return None
             if landed != wanted:
                 return 0
-        doc = make_doc(resp.text)
-        if doc is None:
-            return None
-        error_code = _check_error_page(doc)
-        if error_code:
-            return 0 if error_code in _GONE_CODES else None
         episodes = _parse_episodes(doc)
         return None if episodes is None else len(episodes)
 
@@ -3268,14 +3280,22 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         first read no longer found -- is read once at its own address
         (season_page_episodes).
 
+        The pause file is honoured as in a scrape: once it appears, nothing
+        more is read (what was not gets a "paused" error result), the file is
+        removed and the run counts as paused, so its checkpoint is kept and a
+        resume comes back to this save.
+
         One sign-in for all of it, with one retry; if that fails this raises,
         and the save then confirms nothing.
         """
-        # A fresh session: the run's re-login budget was the run's.
+        # A fresh session: the run's re-login budget was the run's, and its
+        # lock may belong to the scrape's event loop, which this one is not.
         self._session_dead = False
         self._relogin_count = 0
         self._pool_login_error = None
+        self._client_lock = asyncio.Lock()
         client = await self._login_for_pool()
+        paused = False
         try:
             sem = asyncio.Semaphore(max(1, self.pool_workers))
             total = len(series) + len(season_urls)
@@ -3288,10 +3308,24 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                     progress["shown"] = progress["done"]
                     self._progress.write(f"  second read: {progress['done']}/{total}")
 
+            def pause_requested():
+                nonlocal paused
+                paused = paused or self._check_pause()
+                return paused
+
             async def one_series(entry):
                 url = entry.get("url") or entry.get("link", "")
-                info = {"title": entry.get("title", ""), "link": entry.get("link", ""), "url": url, "scrape_url": url}
+                # On the active host, where this read signed in; the result stays
+                # filed under the address the first read used.
+                info = {
+                    "title": entry.get("title", ""),
+                    "link": entry.get("link", ""),
+                    "url": url,
+                    "scrape_url": self.normalize_to_series_url(url),
+                }
                 async with sem:
+                    if pause_requested():
+                        return url, self._error_result(info, "paused")
                     try:
                         result = await self._scrape_one_series(client, info, reuse_series_page=False)
                     except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -3301,6 +3335,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
 
             async def one_season(url):
                 async with sem:
+                    if pause_requested():
+                        return url, None
                     try:
                         count = await self.season_page_episodes(client, url)
                     except Exception:  # pylint: disable=broad-exception-caught
@@ -3314,3 +3350,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         finally:
             self._progress.flush()
             await client.aclose()
+            if paused:
+                self.paused = True
+                self._clear_pause_file()
+                print("  ⏸ Pause file found: the second read stopped; what it did not read waits.")

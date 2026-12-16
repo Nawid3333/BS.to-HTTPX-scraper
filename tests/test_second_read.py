@@ -30,6 +30,8 @@ PARSE = sc._parse_episodes
 SCRAPER_CLS = sc.BsToScraper
 BASE = "https://bs.cine.to"
 SLUG = "show"
+SERIES_PAGE_TABLE = reuse.shown("1")
+SERIES_LINK = f"/serie/{reuse.SLUG}"
 
 
 def season_url(label, slug=SLUG, language="de"):
@@ -65,6 +67,11 @@ class _SecondRead:
         self.error = error
         self.series_asked: list[str] = []
         self.seasons_asked: list[str] = []
+        self.failed_links: list[dict] = []
+        self.failed_saves = 0
+
+    def save_failed_series(self):
+        self.failed_saves += 1
 
     async def read_again(self, series_entries, season_urls):
         self.series_asked = [entry["url"] for entry in series_entries]
@@ -85,6 +92,15 @@ def _save(index, scraped, reader, answer="y"):
     with open(path, encoding="utf-8") as f:
         saved = {entry["title"]: entry for entry in json.load(f)}
     return result, saved, out.getvalue(), answers.asked
+
+
+def _saved(result):
+    """The save's own verdict: bs.to returns (saved, changes), the siblings a bool."""
+    return result[0] if isinstance(result, tuple) else result
+
+
+def _eps(count, watched=0):
+    return [episode(n, watched=n <= watched) for n in range(1, count + 1)]
 
 
 def _numbers(entry, label):
@@ -423,6 +439,152 @@ class ShortReadTests(unittest.TestCase):
     def test_a_second_classic_table_fails_the_page(self):
         table = '<table class="episodes"><tr><td>1</td><td><strong>One</strong></td></tr></table>'
         self.assertIsNone(PARSE(sc.make_doc(f"<html><body>{table}{table}</body></html>")))
+
+    def test_a_generic_episode_table_is_read_whole_too(self):
+        rows = '<tr class="episode-row"><th class="episode-number-cell">1</th></tr>'
+        rows += '<tr><th class="episode-number-cell">2</th></tr>'
+        self.assertIsNone(
+            PARSE(sc.make_doc(f'<html><body><table class="episodes"><tbody>{rows}</tbody></table></body></html>'))
+        )
+
+    def test_a_second_table_is_counted_whichever_selector_found_the_first(self):
+        first = '<table class="episodes"><tr class="episode-row"><td>1</td><td><strong>One</strong></td></tr></table>'
+        second = '<table class="episodes"><tr><td>2</td><td><strong>Two</strong></td></tr></table>'
+        self.assertIsNone(PARSE(sc.make_doc(f"<html><body>{first}{second}</body></html>")))
+
+
+class ReviewFollowUpTests(unittest.TestCase):
+    """Cases the first review of the second read turned up."""
+
+    def test_a_new_episode_both_reads_list_comes_in_unwatched_when_they_disagree_on_its_mark(self):
+        first = _show(_season(1, eps=[*_eps(10), episode(11, watched=True)]))
+        second = _show(_season(1, eps=[*_eps(10), episode(11)]))
+        reader = _SecondRead({first["url"]: second})
+        _ok, saved, out, prompts = _save([_show(_season(1, 10))], [first], reader)
+        self.assertTrue(_asked(prompts, "Add these new episodes"))
+        self.assertIn("now watched 11", out)
+        self.assertEqual(_numbers(saved["Show"], 1), list(range(1, 12)))
+        self.assertEqual(saved["Show"]["watched_episodes"], 0)
+
+    def test_a_new_season_the_reads_agree_on_no_episode_of_is_left_out(self):
+        first = _show(_season(1, 10, watched=2), _season(2, eps=[episode(1)]))
+        second = _show(_season(1, 10, watched=2), _season(2, eps=[episode(2)]))
+        reader = _SecondRead({first["url"]: second})
+        _ok, saved, _out, _prompts = _save([_show(_season(1, 10))], [first], reader)
+        self.assertEqual([s["season"] for s in saved["Show"]["seasons"]], ["1"])
+        self.assertEqual(saved["Show"]["watched_episodes"], 2)
+
+    @unittest.skipUnless(SUPPORTS_SUBSCRIPTIONS, "this site has no subscribe/watchlist feature")
+    def test_two_reads_that_could_not_see_the_subscribe_button_change_nothing(self):
+        first = _show(_season(1, watched=1), subscribed=None, watchlist=False)
+        second = _show(_season(1, watched=1), subscribed=None, watchlist=False)
+        reader = _SecondRead({first["url"]: second})
+        index = _show(_season(1), subscribed=True, watchlist=False)
+        _ok, saved, _out, prompts = _save([index], [first], reader)
+        self.assertFalse(_asked(prompts, "subscription/watchlist"))
+        self.assertTrue(saved["Show"]["subscribed"])
+
+    def test_an_approved_removal_of_the_last_confirmed_season_takes_effect(self):
+        # Both reads leave season 1 out and its page has no episodes; they
+        # disagree on what came instead, so no season is agreed at all.
+        first, second = _show(_season(2, eps=[episode(1)])), _show(_season(3, eps=[episode(1)]))
+        reader = _SecondRead({first["url"]: second}, pages={season_url(1): 0})
+        _ok, saved, _out, prompts = _save([_show(_season(1, 10))], [first], reader)
+        self.assertTrue(_asked(prompts, "DELETE these whole seasons"))
+        self.assertEqual(saved["Show"]["seasons"], [])
+
+    def test_series_the_second_read_could_not_read_go_on_the_failed_list(self):
+        first = _show(_season(1, 10))
+        failed = {
+            "title": "Show",
+            "url": first["url"],
+            "seasons": [],
+            "_error": True,
+            "_error_reason": "503 server error",
+        }
+        reader = _SecondRead({first["url"]: failed})
+        result, _saved_entries, _out, _prompts = _save([_show(_season(1, 12))], [first], reader)
+        self.assertFalse(_saved(result), "nothing was saved, so the run must not report a save")
+        self.assertEqual(
+            [(f["url"], f["reason"]) for f in reader.failed_links], [(first["url"], "second read: 503 server error")]
+        )
+        self.assertEqual(reader.failed_saves, 1)
+
+    def test_a_failed_sign_in_puts_every_changed_series_on_the_failed_list(self):
+        changed = [_show(_season(1, 10)), _show(_season(1, 10), title="Other", slug="other")]
+        reader = _SecondRead(error=RuntimeError("Login failed"))
+        index = [_show(_season(1, 12)), _show(_season(1, 12), title="Other", slug="other")]
+        result, _saved_entries, out, _prompts = _save(index, changed, reader)
+        self.assertFalse(_saved(result))
+        self.assertEqual(sorted(f["reason"] for f in reader.failed_links), ["second read: Login failed"] * 2)
+        self.assertIn("the 2 series are on the failed list", out)
+
+    @unittest.skipUnless(hasattr(im, "_detect_housekeeping_changes"), "this site has no episode-0 housekeeping")
+    def test_reads_that_disagree_on_the_episode_0_flag_keep_the_indexs_and_are_read_again(self):
+        index = _show(_season(1, 10, ignored_episode_0=True))
+        first = _show(_season(1, 10))
+        second = _show(_season(1, 10, ignored_episode_0=True))
+        reader = _SecondRead({first["url"]: second})
+        _ok, saved, _out, prompts = _save([index], [first], reader)
+        self.assertEqual(reader.series_asked, [first["url"]], "housekeeping alone is read twice too")
+        self.assertFalse(_asked(prompts, "episode 0"))
+        self.assertTrue(saved["Show"]["seasons"][0].get("ignored_episode_0"))
+
+    def test_episode_numbers_stored_as_text_sort_among_the_numbers(self):
+        rows = [{"number": 3}, {"number": "2"}, {"number": None}, {"number": 1}, {"number": "x"}]
+        self.assertEqual([r["number"] for r in sorted(rows, key=im._episode_order)], [1, "2", 3, "x", None])
+
+
+class SeasonPageFollowUpTests(unittest.TestCase):
+    """The season page answers only for the series it was asked about."""
+
+    URL = SeasonPageTests.URL
+    _count = SeasonPageTests._count
+
+    def test_a_page_that_lands_on_another_series_cannot_tell(self):
+        self.assertIsNone(self._count(FakeResponse(200, _page([]), url=season_url(9, slug="other")))[0])
+
+    def test_not_found_on_another_series_cannot_tell(self):
+        self.assertIsNone(self._count(FakeResponse(404, "", url=season_url(9, slug="other")))[0])
+
+    def test_an_error_page_counts_for_nothing_even_on_another_season(self):
+        error = "<html><head><title>503 Service Unavailable</title></head><body><h2>503</h2></body></html>"
+        self.assertIsNone(self._count(FakeResponse(200, error, url=season_url(1)))[0])
+
+
+class ReadAgainFollowUpTests(unittest.TestCase):
+    def test_a_pause_file_stops_the_second_read_and_keeps_the_run_paused(self):
+        cleared = []
+        pages = reuse.season_pages()
+        client = _ReuseClient(reuse.series_page(SERIES_PAGE_TABLE), pages)
+        scraper = SCRAPER_CLS()
+
+        async def login():
+            return client
+
+        scraper._login_for_pool = login  # type: ignore[method-assign]
+        scraper._check_pause = lambda: True  # type: ignore[method-assign]
+        scraper._clear_pause_file = lambda: cleared.append(True)  # type: ignore[method-assign]
+        entry = {"title": "Test Series", "url": reuse.SERIES_URL, "link": SERIES_LINK}
+        with captured_output():
+            results, _counts = asyncio.run(scraper.read_again([entry], []))
+        self.assertEqual(results[reuse.SERIES_URL]["_error_reason"], "paused")
+        self.assertEqual(client.requests, {})
+        self.assertTrue(scraper.paused)
+        self.assertEqual(cleared, [True])
+
+    def test_the_second_read_gets_a_session_lock_of_its_own(self):
+        scraper = SCRAPER_CLS()
+        old = scraper._client_lock
+        client = _ReuseClient(reuse.series_page(SERIES_PAGE_TABLE), reuse.season_pages())
+
+        async def login():
+            return client
+
+        scraper._login_for_pool = login  # type: ignore[method-assign]
+        with mock.patch.object(sc, "_ANON_REREAD_DELAY", (0.0, 0.0)), captured_output():
+            asyncio.run(scraper.read_again([], []))
+        self.assertIsNot(scraper._client_lock, old)
 
 
 if __name__ == "__main__":

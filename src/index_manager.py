@@ -328,6 +328,22 @@ def get_episode_counts(series):
     return total, watched
 
 
+def _episode_order(episode):
+    """Sort key for a season's episode list: by number, None last.
+
+    A number stored as text ("2") sorts as the number it names, and anything
+    that is no number at all sorts after the numbers. A hand-edited index can
+    hold "2" next to 3, and sorting on the raw values raised TypeError there.
+    """
+    number = episode.get("number")
+    if number is None:
+        return (2, 0, "")
+    try:
+        return (0, int(number), "")
+    except (TypeError, ValueError):
+        return (1, 0, str(number))
+
+
 def sync_season_counts(season):
     """Recompute one season's stored watched/total counters from its episodes.
 
@@ -1347,7 +1363,7 @@ def _merge_existing_series(  # pylint: disable=too-many-locals
                 old_eps = {num: ep for num, ep in old_eps.items() if num in seen_new}
             old_seasons[season_label]["episodes"] = sorted(
                 old_eps.values(),
-                key=lambda e: e.get("number", 0),
+                key=_episode_order,
             )
             # The episode list above was just rebuilt; refresh this season's
             # derived counters so they cannot drift away from it.
@@ -1375,10 +1391,11 @@ def _merge_existing_series(  # pylint: disable=too-many-locals
             old_seasons[season_label] = new_season
 
     new_labels = {season.get("season") for season in new_entry.get("seasons", [])}
-    if allowed.get("season_remove", False) and new_labels:
+    if allowed.get("season_remove", False) and (new_labels or new_entry.get("_seasons_agreed")):
         # `new_labels` must be non-empty: a series whose scrape failed arrives
         # here with no seasons at all, and that is a failed request, not the
-        # site having deleted the whole show.
+        # site having deleted the whole show. A series the second read agreed
+        # on is the exception (_agreed_series).
         old_seasons = {label: season for label, season in old_seasons.items() if label in new_labels}
     old_entry["seasons"] = list(old_seasons.values())
     old_entry["total_seasons"] = len(old_entry["seasons"])
@@ -1718,20 +1735,34 @@ def _same_row(first, second):
 
 
 def _agreed_season(old_season, first, second):
-    """One season as both reads agree on it, episode by episode; the index's row wherever they differ."""
+    """One season as both reads agree on it, episode by episode; the index's row wherever they differ.
+
+    An episode both reads list but mark differently exists either way: it
+    keeps the index's row, or, when the index has none yet, comes in as the
+    first read's row unwatched -- only its watched mark waits. The episode-0
+    ignore flag follows the reads only where they agree on it.
+    """
     old_eps = {str(ep.get("number")): ep for ep in (old_season or {}).get("episodes", [])}
     first_eps = {str(ep.get("number")): ep for ep in first.get("episodes", [])}
     second_eps = {str(ep.get("number")): ep for ep in second.get("episodes", [])}
     episodes = []
     for number in dict.fromkeys([*first_eps, *old_eps, *second_eps]):
-        row = first_eps.get(number)
-        if not _same_row(row, second_eps.get(number)):
-            row = old_eps.get(number)
+        row, other = first_eps.get(number), second_eps.get(number)
+        if not _same_row(row, other):
+            if row is not None and other is not None and number not in old_eps:
+                row = dict(row, watched=False)
+            else:
+                row = old_eps.get(number)
         if row is not None:
             episodes.append(fast_copy(row))
-    episodes.sort(key=lambda e: (e.get("number") is None, e.get("number") or 0))
+    episodes.sort(key=_episode_order)
     season_entry: dict = dict(first)
     season_entry["episodes"] = episodes
+    if bool(first.get("ignored_episode_0")) != bool(second.get("ignored_episode_0")):
+        if (old_season or {}).get("ignored_episode_0"):
+            season_entry["ignored_episode_0"] = True
+        else:
+            season_entry.pop("ignored_episode_0", None)
     sync_season_counts(season_entry)
     return season_entry
 
@@ -1746,8 +1777,9 @@ def _agreed_series(old_entry, first, second, season_pages=None):
     A season both reads leave out goes only when its own page lists no
     episodes either -- *season_pages* maps its label to that page's episode
     count, None when the page could not tell -- and otherwise stays as the
-    index has it. Sub/WL and titles take the first read's value only when the
-    second read gives the same one.
+    index has it; a new season none of whose episodes the reads agree on is
+    left out. Sub/WL and titles take the first read's value only when the
+    second read gives the same one and neither read is unknown (None).
 
     Returns (entry, kept), kept mapping each season both reads left out but
     its own page kept to that page's answer.
@@ -1760,7 +1792,13 @@ def _agreed_series(old_entry, first, second, season_pages=None):
     kept = {}
     for label in dict.fromkeys([*first_seasons, *old_seasons, *second_seasons]):
         if label in first_seasons and label in second_seasons:
-            seasons.append(_agreed_season(old_seasons.get(label), first_seasons[label], second_seasons[label]))
+            agreed = _agreed_season(old_seasons.get(label), first_seasons[label], second_seasons[label])
+            read_rows = first_seasons[label].get("episodes") or second_seasons[label].get("episodes")
+            if label not in old_seasons and read_rows and not agreed["episodes"]:
+                # A new season the reads agree on no episode of: nothing of it
+                # is confirmed, and an empty season would enter unasked.
+                continue
+            seasons.append(agreed)
         elif label not in old_seasons:
             continue
         elif label in first_seasons or label in second_seasons:
@@ -1770,8 +1808,14 @@ def _agreed_series(old_entry, first, second, season_pages=None):
             seasons.append(fast_copy(old_seasons[label]))
     entry: dict = dict(first)
     entry["seasons"] = seasons
+    # Built from two reads, so even an empty season list is the site's answer,
+    # not a failed scrape; the merge applies an approved season removal then.
+    entry["_seasons_agreed"] = True
     for field in _SERIES_FIELDS:
-        if first.get(field) != second.get(field):
+        value = first.get(field)
+        if value is None or value != second.get(field):
+            # Unknown in a read (a button the page did not show), or two
+            # reads that differ: the index's value stands.
             if field in old_entry:
                 entry[field] = old_entry[field]
             else:
@@ -1819,7 +1863,26 @@ def _unconfirmed_lines(before, after, kept_seasons, unread):
     return lines
 
 
-def _confirm_by_second_read(scraper, old_data, new_dict, changes):
+def _hold_for_retry(scraper, entries, reasons):
+    """Put series whose changes could not be confirmed on the scraper's failed list.
+
+    The retry option reads that list. A retry run has already taken the
+    series off it on the first read's success, so without this the changes
+    would wait for the next scrape that happens to include the series.
+    """
+    for key, entry in entries.items():
+        scraper.failed_links.append(
+            {
+                "url": entry.get("url", ""),
+                "title": entry.get("title", key),
+                "link": entry.get("link", ""),
+                "reason": f"second read: {reasons[key]}",
+            }
+        )
+    scraper.save_failed_series()
+
+
+def _confirm_by_second_read(scraper, old_data, new_dict, changes, also=()):
     """Read every changed series a second time; keep only the changes both reads agree on.
 
     Returns (new_dict, changes, held). Without a scraper nothing can be read
@@ -1829,13 +1892,18 @@ def _confirm_by_second_read(scraper, old_data, new_dict, changes):
     what the two reads agree on (_agreed_series); a season both reads leave
     out is also read at its own address. A series the second read could not
     read keeps the index's state entirely, and so does every series when the
-    second read cannot sign in. The changes are then detected afresh, so the
+    second read cannot sign in; those series go on the failed list for the
+    retry option. *also* names further series to read again (episode-0
+    housekeeping, which changes does not list). The changes are then detected afresh, so the
     prompts list only confirmed ones; held is how many were not. Each is named
     on screen -- or, when the second read failed outright, counted in one
     line. Those stay as the index has them, and the next scrape looks at them
     again.
     """
-    keys = _changed_series(changes, old_data)
+    keys = sorted(
+        set(_changed_series(changes, old_data)) | {key for key in also if key in old_data and key in new_dict},
+        key=_report_order,
+    )
     if scraper is None:
         return new_dict, changes, None
     if not keys:
@@ -1866,18 +1934,20 @@ def _confirm_by_second_read(scraper, old_data, new_dict, changes):
         if not second or second.get("_error"):
             # Nothing of this series is confirmed: it stays out of the merge.
             del agreed[key]
-            unread[key] = (second or {}).get("_error_reason") or "not read"
+            unread[key] = (second or {}).get("_error_reason") or str(failure or "not read")
             continue
         labels = {label: pages.get(url) for (title, label), url in season_urls.items() if title == key}
         agreed[key], kept = _agreed_series(old_data[key], first, second, labels)
         kept_seasons.update({(key, label): count for label, count in kept.items()})
+    if unread:
+        _hold_for_retry(scraper, {key: new_dict[key] for key in unread}, unread)
     confirmed = detect_changes(old_data, agreed)
     held = before - _change_count(confirmed)
     logger.info("Second read: %d of %d change(s) confirmed, %d series not read", before - held, before, len(unread))
     if failure is not None:
         print(
             f"  ✗ The second read failed ({failure}): no change could be confirmed. "
-            f"The index keeps all {before} as they are; the next scrape looks again."
+            f"The index keeps all {before} as they are; the {len(unread)} series are on the failed list."
         )
         return agreed, confirmed, held
     print(f"  ✓ Confirmed by the second read: {before - held} of {before} change(s).")
@@ -1886,7 +1956,10 @@ def _confirm_by_second_read(scraper, old_data, new_dict, changes):
         print("\n  ⚠ Not confirmed -- kept as the index has them, looked at again next scrape:")
         paginate_list(lines, lambda line: line)
     if unread:
-        print(f"\n  ⚠ {len(unread)} series could not be read a second time -- their changes wait for the next scrape:")
+        print(
+            f"\n  ⚠ {len(unread)} series could not be read a second time -- their changes wait, "
+            "and they are on the failed list:"
+        )
         paginate_list(
             sorted(unread, key=_report_order),
             lambda key: f"    • {key}  {new_dict[key].get('url') or new_dict[key].get('link', '')}  ({unread[key]})",
@@ -1915,8 +1988,9 @@ def confirm_and_save_changes(new_data, description="data", index_manager=None, *
             shown (_confirm_by_second_read). Without one the first read decides.
 
     Returns (saved: bool, changes: dict | None): saved is True when the
-    changes were saved or there were none, False when they were declined or
-    could not be saved; changes is the diff of the series the index already
+    changes were saved or there were none, False when they were declined,
+    could not be saved, or all wait on a second read that did not confirm
+    them; changes is the diff of the series the index already
     held, None when nothing was diffed.
     """
     # Through an IndexManager either way. Without one this read the file raw:
@@ -1986,8 +2060,9 @@ def confirm_and_save_changes(new_data, description="data", index_manager=None, *
             print(f"\n\u2713 {description} already up to date.")
         logger.info("No further changes to save for %s.", description)
         # A declined site-changes screen saved nothing, so the run does not
-        # report itself as saved.
-        return outcome != "declined", changes
+        # report itself as saved; nor does one whose changes all wait on the
+        # second read, unless the site-changes screen wrote the index.
+        return outcome == "applied" or (outcome == "none" and not held), changes
 
     show_changes(
         changes,
@@ -2025,7 +2100,7 @@ def confirm_and_save_changes(new_data, description="data", index_manager=None, *
         if outcome == "none":
             print(f"\n\u2713 {description} already up to date.")
         logger.info("No further changes to save for %s.", description)
-        return outcome != "declined", changes
+        return outcome == "applied" or (outcome == "none" and not held), changes
 
     if not term.confirm("\nSave these changes? (y/n): "):
         print("\u2717 Changes discarded. Nothing saved.")
