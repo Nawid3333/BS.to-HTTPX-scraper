@@ -214,8 +214,8 @@ async def check_logged_in(host: str, slug: str | None) -> list[Result]:
     scraper.site_url = host
     try:
         client = await scraper._create_logged_in_client(verify=True)
-    except httpx.HTTPError as exc:
-        return [Result("login", UNREACHABLE, type(exc).__name__)]
+    except (scraper_module.SiteRequestError, httpx.HTTPError) as exc:
+        return [Result("login", UNREACHABLE, scraper_module.error_text(exc))]
     except RuntimeError:
         # The message can only say "check credentials"; a stale secret and a
         # changed login flow look the same from here.

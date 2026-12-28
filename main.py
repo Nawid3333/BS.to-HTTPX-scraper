@@ -1179,6 +1179,8 @@ def _print_paused(scraper):
         print("\n⚠ Scraping was paused — checkpoint preserved for resume.")
     elif scraper is not None and not scraper.checkpointing:
         print("\n⚠ Scraping was paused — this kind of run keeps no checkpoint; start it again to finish.")
+    elif scraper is not None and scraper.completed_links:
+        print("\n⚠ Scraping was paused — but its checkpoint could not be saved; see the error above.")
     else:
         print("\n⚠ Scraping was paused — there is nothing to resume yet; start it again.")
 

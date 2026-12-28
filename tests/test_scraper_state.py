@@ -298,6 +298,11 @@ class TestPeriodicCheckpointKeepsItsResults:
         remaining = resumed._filter_completed(_items(25))
         assert remaining is not None and len(remaining) == 5
 
+    def test_a_run_whose_series_all_failed_so_far_writes_no_empty_checkpoint(self, scraper):
+        _fake_pool(scraper, fail={entry["link"] for entry in _items(10)})
+        asyncio.run(scraper._scrape_list(_items(10), num_workers=1))
+        assert not os.path.exists(scraper.checkpoint_file)
+
     def test_a_series_that_failed_is_tried_again_after_a_crash(self, scraper):
         """Its failure lived only in memory, so skipping it would leave no trace."""
         _fake_pool(scraper, fail={"/series/s3"})

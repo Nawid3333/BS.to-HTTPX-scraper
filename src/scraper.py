@@ -1053,6 +1053,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         # runs have nothing worth resuming, and the checkpoint on disk belongs
         # to whichever paused run the user may still want to resume; see run().
         self.checkpointing = True
+        # True once this run's last full save reached the disk; see resumable.
+        self._checkpoint_saved = False
         # How many leading entries of the run's results are already on disk,
         # in the checkpoint or its journal; see _checkpoint_snapshot.
         self._journaled = 0
@@ -1148,11 +1150,13 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
 
     @property
     def resumable(self) -> bool:
-        """True when this run has done something a resume could build on.
+        """True when a resume can pick this run up: its checkpoint is on disk.
 
-        Only then is its checkpoint written; see _sync_save_checkpoint.
+        Having finished some series is not enough. A save that failed, on a
+        full disk say, is only logged, so the messages that promise a resume
+        ask this instead of guessing from what is in memory.
         """
-        return self.checkpointing and bool(self.completed_links)
+        return self.checkpointing and self._checkpoint_saved
 
     def _sync_save_checkpoint(self, include_data=False):
         """Synchronous checkpoint writer; thread-safe.
@@ -1168,7 +1172,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         to resume and load_checkpoint then reported as not found.
         """
         with self._lock:
-            if not self.resumable:
+            if not self.checkpointing or not self.completed_links:
                 return
             payload = {
                 "completed_links": list(self.completed_links),
@@ -1186,7 +1190,9 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 atomic_write_json(self.checkpoint_file, payload, indent=None, backup=False)
             except Exception as e:
                 logger.error("Failed to save checkpoint: %s", e)
+                self._checkpoint_saved = False
                 return
+            self._checkpoint_saved = True
             if include_data:
                 self._discard_journal_locked()
                 self._journaled = len(self.series_data)
@@ -1247,6 +1253,10 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                     # Not on disk, so not done: the next snapshot takes them again.
                     self._journaled = min(self._journaled, start)
                     return
+            if not links:
+                # Every series so far failed; they are tried again after a
+                # crash, so there is nothing a checkpoint could record.
+                return
             payload = {
                 "completed_links": links,
                 "mode": self._checkpoint_mode,
@@ -1307,6 +1317,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                     os.remove(self.checkpoint_file)
             except OSError:
                 pass
+            self._checkpoint_saved = False
             self._discard_journal_locked()
 
     # -- Failed series management ------------------------------------

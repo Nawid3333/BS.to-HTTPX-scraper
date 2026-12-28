@@ -127,6 +127,15 @@ class TestOutageIsNotABug:
         with open(scraper.checkpoint_file, encoding="utf-8") as fh:
             assert json.load(fh)["completed_links"] == [LINK]
 
+    def test_the_menu_promises_no_resume_when_the_checkpoint_could_not_be_saved(self, scraper, capsys):
+        scraper.completed_links = {LINK}
+        _fail_with(scraper, httpx.ConnectTimeout(""))
+        with mock.patch.object(sc, "atomic_write_json", side_effect=OSError("disk full")):
+            _run_from_menu(scraper)
+        out = capsys.readouterr().out
+        assert "Network error occurred" in out
+        assert "kept in the checkpoint" not in out
+
 
 class TestEmptyCheckpoint:
     def test_a_run_that_got_nowhere_leaves_none(self, scraper):
@@ -165,3 +174,12 @@ class TestPauseMessage:
         _run_from_menu(scraper)
         assert "checkpoint preserved for resume" in capsys.readouterr().out
         assert os.path.exists(scraper.checkpoint_file)
+
+    def test_a_pause_whose_checkpoint_could_not_be_saved_says_so(self, scraper, capsys):
+        scraper.completed_links = {LINK}
+        _fail_with(scraper, sc.ScrapingPausedError("paused"))
+        with mock.patch.object(sc, "atomic_write_json", side_effect=OSError("disk full")):
+            _run_from_menu(scraper)
+        out = capsys.readouterr().out
+        assert "could not be saved" in out
+        assert "preserved" not in out
