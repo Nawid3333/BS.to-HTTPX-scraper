@@ -255,7 +255,7 @@ touch data/.pause_scraping          # Linux / macOS
 New-Item data\.pause_scraping -ItemType File   # PowerShell
 ```
 
-Active workers check for this file periodically and finish their current series before stopping. Once at least one series is done, the checkpoint is saved so you can resume the run later. Delete the file to allow new scrapes to run.
+Active workers check for this file periodically and finish their current series before stopping. Once at least one series was scraped successfully, the checkpoint is saved so you can resume the run later. Delete the file to allow new scrapes to run.
 
 ## Ignored Series
 

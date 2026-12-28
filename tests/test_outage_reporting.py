@@ -113,6 +113,7 @@ class TestOutageIsNotABug:
         out = capsys.readouterr().out
         assert "Network error occurred: no answer in time (ConnectTimeout)" in out
         assert "Unexpected error" not in out
+        assert out.count("no answer in time") == 1
         assert "checkpoint" not in out, "nothing was scraped, so there is nothing to resume"
 
     def test_the_menu_says_when_there_is_something_to_resume(self, scraper, capsys):
@@ -135,6 +136,36 @@ class TestOutageIsNotABug:
         out = capsys.readouterr().out
         assert "Network error occurred" in out
         assert "kept in the checkpoint" not in out
+        assert "could not be saved" in out
+
+    def test_the_log_file_gets_the_error_and_the_console_does_not_repeat_it(self, scraper, caplog):
+        _fail_with(scraper, httpx.ConnectTimeout(""))
+        with caplog.at_level(logging.INFO):
+            _run_from_menu(scraper)
+        (record,) = [r for r in caplog.records if r.getMessage().startswith("Network error in")]
+        assert main._file_handler.filter(record)
+        assert not main._console_handler.filter(record)
+
+    def test_an_ordinary_error_still_reaches_the_console(self):
+        record = logging.LogRecord("x", logging.ERROR, __file__, 1, "boom", None, None)
+        assert main._console_handler.filter(record)
+
+    def test_a_failed_save_points_to_the_earlier_checkpoint(self, scraper, capsys):
+        """The atomic writer leaves the older file alone, and the next start offers it."""
+
+        async def fail_after_a_periodic_save(**_kwargs):
+            scraper.completed_links = {LINK}
+            scraper._write_periodic_checkpoint([LINK], [], 0)
+            write.side_effect = OSError("disk full")
+            raise httpx.ConnectTimeout("")
+
+        scraper._async_run = fail_after_a_periodic_save
+        with mock.patch.object(sc, "atomic_write_json", wraps=sc.atomic_write_json) as write:
+            _run_from_menu(scraper)
+        out = capsys.readouterr().out
+        assert "earlier checkpoint is there" in out
+        assert "kept in the checkpoint" not in out
+        assert os.path.exists(scraper.checkpoint_file)
 
 
 class TestEmptyCheckpoint:
@@ -183,3 +214,12 @@ class TestPauseMessage:
         out = capsys.readouterr().out
         assert "could not be saved" in out
         assert "preserved" not in out
+
+    def test_a_resumed_run_whose_save_fails_points_to_the_checkpoint_it_came_from(self, scraper, capsys):
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump({"completed_links": [LINK], "mode": "new_only", "series_data": []}, fh)
+        assert scraper.load_checkpoint()
+        _fail_with(scraper, sc.ScrapingPausedError("paused"))
+        with mock.patch.object(sc, "atomic_write_json", side_effect=OSError("disk full")):
+            _run_from_menu(scraper)
+        assert "earlier checkpoint can still be resumed" in capsys.readouterr().out

@@ -1027,6 +1027,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         self.series_data: list[dict] = []
         self.all_discovered_series: list[dict] | None = None
         self.completed_links: set[str] = set()
+        # The completed links whose series ended in an error; see finished_links.
+        self._errored_links: set[str] = set()
         self.failed_links: list[dict] = []
         self.attempted_urls: set[str] = set()
 
@@ -1053,8 +1055,10 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         # runs have nothing worth resuming, and the checkpoint on disk belongs
         # to whichever paused run the user may still want to resume; see run().
         self.checkpointing = True
-        # True once this run's last full save reached the disk; see resumable.
+        # Whether this run's last full save reached the disk, and whether any
+        # usable checkpoint is there; see resumable and earlier_checkpoint.
         self._checkpoint_saved = False
+        self._checkpoint_on_disk = False
         # How many leading entries of the run's results are already on disk,
         # in the checkpoint or its journal; see _checkpoint_snapshot.
         self._journaled = 0
@@ -1149,6 +1153,16 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 os.remove(self.checkpoint_journal)
 
     @property
+    def finished_links(self) -> set[str]:
+        """The links a resume may skip: attempted, and not ended in an error.
+
+        completed_links holds the failed ones too, so that no series is
+        scraped twice within one run. In a checkpoint they made a resume skip
+        every series an outage had cost and call it done.
+        """
+        return self.completed_links - self._errored_links
+
+    @property
     def resumable(self) -> bool:
         """True when a resume can pick this run up: its checkpoint is on disk.
 
@@ -1157,6 +1171,16 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         ask this instead of guessing from what is in memory.
         """
         return self.checkpointing and self._checkpoint_saved
+
+    @property
+    def earlier_checkpoint(self) -> bool:
+        """True when the last save failed but an older checkpoint survived it.
+
+        A periodic save, or the checkpoint this run was resumed from: the
+        failed write leaves that file as it was, so a resume works and
+        repeats what came after it.
+        """
+        return self.checkpointing and self._checkpoint_on_disk and not self._checkpoint_saved
 
     def _sync_save_checkpoint(self, include_data=False):
         """Synchronous checkpoint writer; thread-safe.
@@ -1167,20 +1191,23 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         frequent save during a run is _write_periodic_checkpoint.
 
         A run that keeps no checkpoint (see run()) writes nothing at all, and
-        neither does one that is not through with a single series: a login
-        that failed used to leave an empty checkpoint, which the menu offered
+        neither does one that has not finished a single series: a login that
+        failed used to leave an empty checkpoint, which the menu offered
         to resume and load_checkpoint then reported as not found.
         """
         with self._lock:
-            if not self.checkpointing or not self.completed_links:
+            finished = self.finished_links
+            if not self.checkpointing or not finished:
                 return
             payload = {
-                "completed_links": list(self.completed_links),
+                "completed_links": list(finished),
                 "mode": self._checkpoint_mode,
                 "timestamp": time.time(),
             }
             if include_data:
-                payload["series_data"] = self.series_data
+                # A failed series is scraped again on a resume, so its error
+                # entry must not be loaded beside the new result.
+                payload["series_data"] = [s for s in self.series_data if not (isinstance(s, dict) and s.get("_error"))]
             try:
                 # No backup here (unlike failed/ignore lists): this is the
                 # highest-frequency writer -- it can include the full
@@ -1193,6 +1220,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 self._checkpoint_saved = False
                 return
             self._checkpoint_saved = True
+            self._checkpoint_on_disk = True
             if include_data:
                 self._discard_journal_locked()
                 self._journaled = len(self.series_data)
@@ -1266,6 +1294,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 atomic_write_json(self.checkpoint_file, payload, indent=None, backup=False)
             except Exception as e:
                 logger.error("Failed to save checkpoint: %s", e)
+                return
+            self._checkpoint_on_disk = True
 
     async def asave_periodic_checkpoint(self, links: list, new_results: list, start: int) -> None:
         """Offload the periodic checkpoint to a thread so the event loop stays free."""
@@ -1291,12 +1321,19 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 self.series_data = _merge_checkpoint_results(
                     self.series_data, _read_journal(self.checkpoint_journal), self.completed_links
                 )
+                # Older versions saved failed series as completed, some with an
+                # error entry in place of a result: those are scraped again.
+                errored = {s.get("link") for s in self.series_data if isinstance(s, dict) and s.get("_error")}
+                if errored:
+                    self.series_data = [s for s in self.series_data if not (isinstance(s, dict) and s.get("_error"))]
+                    self.completed_links -= errored - {s.get("link") for s in self.series_data if isinstance(s, dict)}
                 # Results that came out of the checkpoint file itself exist
                 # nowhere else, and the next periodic save rewrites that file
                 # without them -- so they are journaled again first. Results
                 # read from the journal are already there.
                 self._journaled = 0 if saved_data else len(self.series_data)
-                return bool(self.completed_links)
+                self._checkpoint_on_disk = bool(self.completed_links)
+                return self._checkpoint_on_disk
             except Exception as e:
                 logger.error("Failed to load checkpoint: %s", e)
                 return False
@@ -1317,6 +1354,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                     os.remove(self.checkpoint_file)
             except OSError:
                 pass
+            self._checkpoint_on_disk = False
             self._checkpoint_saved = False
             self._discard_journal_locked()
 
@@ -2381,6 +2419,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 link = info.get("link", "")
                 if link:
                     self.completed_links.add(link)
+                    if result.get("_error"):
+                        self._errored_links.add(link)
                 if info.get("url"):
                     self.attempted_urls.add(info["url"])
 
@@ -2417,7 +2457,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                         "reason": reason,
                     }
                 )
-                # Still append to results so checkpoint data is complete
+                # Kept among the results; a checkpoint leaves it out.
                 results.append(result)
             else:
                 if result["total_episodes"] == 0:

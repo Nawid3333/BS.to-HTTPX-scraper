@@ -487,9 +487,14 @@ class RefreshThatNeverStartedTests(_FlowTest):
 
     def test_a_site_that_is_down_is_reported_without_a_traceback(self):
         self._seed()
+        # The login wraps its failures; the catalogue fetch lets httpx's through.
+        for error in (httpx.ConnectTimeout(""), genre_stats.SiteRequestError("no answer in time (ConnectTimeout)")):
+            with self.subTest(type(error).__name__):
+                self._assert_reported_without_a_traceback(error)
 
+    def _assert_reported_without_a_traceback(self, error):
         async def down(_self, verify=True):
-            raise httpx.ConnectTimeout("")
+            raise error
 
         with (
             mock.patch.object(genre_stats.BsToScraper, "_create_logged_in_client", down),

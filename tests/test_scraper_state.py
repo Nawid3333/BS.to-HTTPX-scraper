@@ -355,6 +355,75 @@ class TestPeriodicCheckpointKeepsItsResults:
         assert not os.path.exists(scraper.checkpoint_journal)
 
 
+class TestAResumeRetriesWhatFailed:
+    """A failed series used to be saved as completed.
+
+    Every series an outage cost counted as done, so the resume skipped them
+    all and only the retry option ever read them again.
+    """
+
+    @staticmethod
+    def _run(scraper, count, **kwargs):
+        async def pool(**_kwargs):
+            await scraper._scrape_list(_items(count), num_workers=1)
+            if not kwargs.get("resume_only"):
+                raise sc.SiteRequestError("down")
+
+        scraper._async_run = pool
+        scraper.run(**kwargs)
+
+    def test_a_run_in_which_every_series_failed_leaves_nothing_to_resume(self, scraper):
+        _fake_pool(scraper, fail={"/series/s0", "/series/s1"})
+        with pytest.raises(sc.SiteRequestError):
+            self._run(scraper, 2)
+        assert not os.path.exists(scraper.checkpoint_file)
+        assert not scraper.resumable
+        assert len(scraper.load_failed_series()) == 2
+
+    def test_a_resume_scrapes_the_failed_series_again(self, scraper):
+        _fake_pool(scraper, fail={"/series/s1"})
+        with pytest.raises(sc.SiteRequestError):
+            self._run(scraper, 3)
+        assert scraper.resumable
+
+        resumed = Scraper()
+        for name in ("checkpoint_file", "failed_file", "ignore_file", "pause_file"):
+            setattr(resumed, name, getattr(scraper, name))
+        _fake_pool(resumed)
+        self._run(resumed, 3, resume_only=True)
+        assert sorted(entry["link"] for entry in resumed.series_data) == ["/series/s0", "/series/s1", "/series/s2"]
+        assert not [entry for entry in resumed.series_data if entry.get("_error")]
+        assert resumed.load_failed_series() == [], "it succeeded, so it leaves the failed list"
+
+    def test_error_entries_stay_out_of_the_saved_results(self, scraper):
+        scraper.completed_links = {"/series/s0", "/series/s1"}
+        scraper._errored_links = {"/series/s1"}
+        scraper.series_data = [{"link": "/series/s0"}, {"link": "/series/s1", "_error": True}]
+        scraper.save_checkpoint(include_data=True)
+        with open(scraper.checkpoint_file, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        assert saved["completed_links"] == ["/series/s0"]
+        assert saved["series_data"] == [{"link": "/series/s0"}]
+
+    def test_a_checkpoint_of_an_older_version_gives_its_failed_series_back(self, scraper):
+        saved = {
+            "completed_links": ["/series/s0", "/series/s1"],
+            "mode": "all_series",
+            "series_data": [{"link": "/series/s0"}, {"link": "/series/s1", "_error": True}],
+        }
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump(saved, fh)
+        assert scraper.load_checkpoint() is True
+        assert scraper.completed_links == {"/series/s0"}
+        assert scraper.series_data == [{"link": "/series/s0"}]
+
+    def test_a_failed_series_is_not_scraped_twice_within_one_run(self, scraper):
+        _fake_pool(scraper, fail={"/series/s1"})
+        asyncio.run(scraper._scrape_list(_items(3), num_workers=1))
+        remaining = scraper._filter_completed(_items(4))
+        assert [entry["link"] for entry in remaining] == ["/series/s3"]
+
+
 class TestRunsThatKeepNoCheckpoint:
     """A single-anime add or a nested rescrape used to wipe a paused run's checkpoint.
 

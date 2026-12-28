@@ -337,6 +337,16 @@ class ColorFormatter(logging.Formatter):
         return style(text, *codes) if codes else paint(text)
 
 
+# Passed as a log call's `extra` when the same thing was just printed: the
+# record goes to the log file only, and the console says it once.
+FILE_ONLY = {"file_only": True}
+
+
+def for_console(record: logging.LogRecord) -> bool:
+    """Console handler filter: leave out what was logged with FILE_ONLY."""
+    return not getattr(record, "file_only", False)
+
+
 class PlainFormatter(logging.Formatter):
     """Strip ANSI codes on the way to the log file.
 

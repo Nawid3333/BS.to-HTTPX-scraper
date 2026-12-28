@@ -202,6 +202,7 @@ class _RecordingScraper:
         self.paused = False
         self.checkpointing = True
         self.resumable = True
+        self.earlier_checkpoint = False
         self.site_url = ""
         self.kwargs = None
         type(self).made.append(self)

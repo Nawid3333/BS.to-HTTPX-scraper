@@ -394,7 +394,7 @@ def scrape_genres(site_url: str | None = None) -> dict:
     except (SiteRequestError, httpx.HTTPError) as exc:
         # The site is down, not a bug: no traceback, as in the scraper's run().
         print(f"\n✗ Genre scrape failed: {error_text(exc)}")
-        logger.error("Genre scrape failed: %s", error_text(exc))
+        logger.error("Genre scrape failed: %s", error_text(exc), extra=term.FILE_ONLY)
     except Exception as exc:  # noqa: BLE001
         print(f"\n✗ Genre scrape failed: {error_text(exc)}")
         logger.exception("Genre scrape failed")
