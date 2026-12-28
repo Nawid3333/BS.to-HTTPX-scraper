@@ -52,6 +52,7 @@ from src.index_manager import (
 from src.scraper import (
     BsToScraper,
     ScrapingPausedError,
+    SiteRequestError,
 )
 from src.slug import slug_keys
 from src.term import cinput as input
@@ -1172,6 +1173,16 @@ def _check_checkpoint(expected_mode=None):
     return {"ok": False, "resume": False}
 
 
+def _print_paused(scraper):
+    """Say that a run was paused, and whether it can be resumed."""
+    if scraper is not None and scraper.resumable:
+        print("\n⚠ Scraping was paused — checkpoint preserved for resume.")
+    elif scraper is not None and not scraper.checkpointing:
+        print("\n⚠ Scraping was paused — this kind of run keeps no checkpoint; start it again to finish.")
+    else:
+        print("\n⚠ Scraping was paused — there is nothing to resume yet; start it again.")
+
+
 def _run_scrape_and_save(
     run_kwargs,
     description,
@@ -1251,10 +1262,8 @@ def _run_scrape_and_save(
         # paused run the user still means to resume.
         if not scraper.paused:
             scraper.clear_checkpoint()
-        elif scraper.checkpointing:
-            print("\n\u26a0 Scraping was paused \u2014 checkpoint preserved for resume.")
         else:
-            print("\n\u26a0 Scraping was paused \u2014 this kind of run keeps no checkpoint; start it again to finish.")
+            _print_paused(scraper)
 
         if scraper.failed_links:
             print(f"\n\u26a0 {len(scraper.failed_links)} series failed during scraping.")
@@ -1265,7 +1274,7 @@ def _run_scrape_and_save(
 
         return scraper
     except ScrapingPausedError:
-        print("\n⚠ Scraping was paused — checkpoint preserved for resume.")
+        _print_paused(scraper)
         logger.info("%s paused — returning to menu", description)
         if scraper is not None and scraper.failed_links:
             print(f"\n⚠ {len(scraper.failed_links)} series failed.")
@@ -1276,13 +1285,16 @@ def _run_scrape_and_save(
         if scraper is not None and scraper.series_data:
             scraper.save_checkpoint(include_data=True)
             scraper.save_failed_series()
-            print("✓ Checkpoint saved — resume with option 1/2/3/5/6.")
+            if scraper.resumable:
+                print("✓ Checkpoint saved — resume with option 1/2/3/5/6.")
         if scraper is not None and scraper.failed_links:
             print(f"\n⚠ {len(scraper.failed_links)} series failed.")
             print("→ Use option 6 (Retry failed series) to rescrape these later.")
         return scraper
-    except OSError as exc:
+    except (OSError, SiteRequestError) as exc:
         print(f"\n✗ Network error occurred: {exc}")
+        if scraper is not None and scraper.resumable:
+            print("→ What was scraped so far is kept in the checkpoint; run it again to resume.")
         logger.error(
             "Network error in %s: %s",
             description,

@@ -423,6 +423,19 @@ def _retry_after_seconds(resp) -> float | None:
 # BsToScraper._write_periodic_checkpoint for why.
 
 
+def error_text(exc: BaseException) -> str:
+    """What went wrong, for a message or a failed-list reason; never empty.
+
+    httpx raises its timeouts without any text, so a site that could not be
+    reached was reported as "Login page fetch failed: " and nothing more.
+    """
+    text = str(exc).strip()
+    if text:
+        return text
+    name = type(exc).__name__
+    return f"no answer in time ({name})" if isinstance(exc, httpx.TimeoutException) else name
+
+
 def _journal_path(checkpoint_file: str) -> str:
     """Where a checkpoint keeps the results its periodic saves have recorded."""
     return os.path.splitext(checkpoint_file)[0] + ".journal.jsonl"
@@ -983,6 +996,14 @@ class ScrapingPausedError(Exception):
     """Raised when a pause file is detected during scraping."""
 
 
+class SiteRequestError(RuntimeError):
+    """The site could not be reached, or answered with a server error.
+
+    An outage, not a bug: run() lets it through without logging a traceback,
+    and main.py reports it as a network error.
+    """
+
+
 class _AsyncGetClient(Protocol):
     """Subset of httpx.AsyncClient that only needs GET."""
 
@@ -1086,7 +1107,9 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             if os.path.exists(cp_file):
                 with open(cp_file, encoding="utf-8") as f:
                     data = json.load(f)
-                if isinstance(data, dict):
+                # Without a completed link there is nothing to resume, so the
+                # menu must not offer it; load_checkpoint says no to it too.
+                if isinstance(data, dict) and data.get("completed_links"):
                     return data.get("mode")
         except Exception:  # pylint: disable=broad-exception-caught
             pass
@@ -1123,6 +1146,14 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             if os.path.exists(self.checkpoint_journal):
                 os.remove(self.checkpoint_journal)
 
+    @property
+    def resumable(self) -> bool:
+        """True when this run has done something a resume could build on.
+
+        Only then is its checkpoint written; see _sync_save_checkpoint.
+        """
+        return self.checkpointing and bool(self.completed_links)
+
     def _sync_save_checkpoint(self, include_data=False):
         """Synchronous checkpoint writer; thread-safe.
 
@@ -1131,10 +1162,13 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         write has landed. The final, pause and error paths save this way; the
         frequent save during a run is _write_periodic_checkpoint.
 
-        A run that keeps no checkpoint (see run()) writes nothing at all.
+        A run that keeps no checkpoint (see run()) writes nothing at all, and
+        neither does one that is not through with a single series: a login
+        that failed used to leave an empty checkpoint, which the menu offered
+        to resume and load_checkpoint then reported as not found.
         """
         with self._lock:
-            if not self.checkpointing:
+            if not self.resumable:
                 return
             payload = {
                 "completed_links": list(self.completed_links),
@@ -1441,7 +1475,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                         print(f"  \u2713 {title}: still empty (no seasons \u2014 ignored)")
             except httpx.HTTPError as exc:
                 still_empty += 1
-                print(f"  \u2713 {title}: still unreachable ({exc} \u2014 ignored)")
+                print(f"  \u2713 {title}: still unreachable ({error_text(exc)} \u2014 ignored)")
 
         print(f"\u2192 Re-checked {len(ignored)} ignored: {now_available} now available, {still_empty} still empty")
 
@@ -1668,7 +1702,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         try:
             resp = await client.get(login_url)
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"Login page fetch failed: {exc}") from exc
+            raise SiteRequestError(f"Login page fetch failed: {error_text(exc)}") from exc
         doc = make_doc(resp.text)
         token_input = _first(doc, ".//input[@name='security_token']") if doc is not None else None
         token = token_input.get("value", "") if token_input is not None else ""
@@ -1686,7 +1720,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 follow_redirects=True,
             )
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"Login submission failed: {exc}") from exc
+            raise SiteRequestError(f"Login submission failed: {error_text(exc)}") from exc
 
         # Verify on a non-login page instead of trusting the login response.
         if not verify:
@@ -1698,7 +1732,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             # bad moment.
             verify_resp = await self._get(client, series_list_url)
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"Login could not be checked: {exc}") from exc
+            raise SiteRequestError(f"Login could not be checked: {error_text(exc)}") from exc
         verify_doc = make_doc(verify_resp.text)
         if verify_doc is None or not _is_logged_in(verify_doc):
             raise RuntimeError("Login failed \u2014 check credentials")
@@ -1806,7 +1840,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                     response=resp,
                 )
             if attempt < _MAX_ATTEMPTS:
-                logger.debug("Retrying %s (attempt %d/%d): %s", url, attempt, _MAX_ATTEMPTS, last_exc)
+                logger.debug("Retrying %s (attempt %d/%d): %s", url, attempt, _MAX_ATTEMPTS, error_text(last_exc))
                 await asyncio.sleep(delay)
                 delay *= 2
         assert last_exc is not None
@@ -1858,7 +1892,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         try:
             resp = await self._get(client, url)
         except httpx.HTTPError as exc:
-            return self._error_result(info, str(exc))
+            return self._error_result(info, error_text(exc))
 
         # One tree per series page, read several ways below. This parse used
         # to be a BeautifulSoup build and was the largest unmeasured cost in a
@@ -1895,7 +1929,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 try:
                     resp = await self._get(client, url)
                 except httpx.HTTPError as exc:
-                    return self._error_result(info, str(exc))
+                    return self._error_result(info, error_text(exc))
                 with self._profiler.phase("parse_series"):
                     retry_doc = make_doc(resp.text)
                 if retry_doc is not None:
@@ -1948,7 +1982,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             if isinstance(page, BaseException):
                 return self._error_result(
                     info,
-                    f"season {label} fetch failed: {page}",
+                    f"season {label} fetch failed: {error_text(page)}",
                 )
             logged_in, episodes, season_languages = page
             if episodes is not None and not logged_in:
@@ -2315,11 +2349,11 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                     "Worker %d unexpected error on %s: %s",
                     worker_id,
                     info.get("url", "?"),
-                    exc,
+                    error_text(exc),
                 )
                 result = self._error_result(
                     info,
-                    f"unexpected error: {exc}",
+                    f"unexpected error: {error_text(exc)}",
                 )
 
             self._record_worker_result(
@@ -2634,7 +2668,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                     logger.warning(
                         "Re-scrape of %s failed: %s",
                         info.get("url", "?"),
-                        exc,
+                        error_text(exc),
                     )
                     retried.append(s)
                     continue
@@ -2951,7 +2985,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 "site_url": site_url,
                 "ok": False,
                 "status_code": None,
-                "reason": str(exc),
+                "reason": error_text(exc),
             }
         finally:
             if client and not client.is_closed:
@@ -2995,7 +3029,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             logger.error(
                 "Error fetching catalogue info from %s: %s",
                 site_url,
-                exc,
+                error_text(exc),
             )
             return None, set()
         finally:
@@ -3119,6 +3153,15 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             if self.failed_links:
                 self.save_failed_series()
             raise
+        except (SiteRequestError, httpx.HTTPError) as exc:
+            # The site is down or the line is: one line says it all, and
+            # main.py prints that line. The traceback is for real bugs, below.
+            self.save_checkpoint(include_data=True)
+            if self.failed_links:
+                self.save_failed_series()
+            if isinstance(exc, SiteRequestError):
+                raise
+            raise SiteRequestError(error_text(exc)) from exc
         except Exception:  # pylint: disable=broad-exception-caught
             # An unexpected failure is exactly when the partial work matters
             # most: without this the run's scraped series and failed list were
@@ -3187,9 +3230,9 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             result["title"] = title
             result["season_count"] = season_count
         except httpx.HTTPError as exc:
-            result["error"] = f"http_error_{exc}"
+            result["error"] = f"http_error_{error_text(exc)}"
         except Exception as exc:  # pylint: disable=broad-exception-caught
-            result["error"] = f"exception_{exc}"
+            result["error"] = f"exception_{error_text(exc)}"
         return result
 
     async def check_series_pages(self, urls: list[str]) -> dict[str, dict]:
@@ -3329,7 +3372,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                     try:
                         result = await self._scrape_one_series(client, info, reuse_series_page=False)
                     except Exception as exc:  # pylint: disable=broad-exception-caught
-                        result = self._error_result(info, f"unexpected error: {exc}")
+                        result = self._error_result(info, f"unexpected error: {error_text(exc)}")
                 tick()
                 return url, result
 

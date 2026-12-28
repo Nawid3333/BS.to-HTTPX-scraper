@@ -78,7 +78,9 @@ class TestCheckpoint:
         assert stored()["series_data"]
 
     def test_an_empty_checkpoint_is_not_treated_as_a_resume(self, scraper):
-        scraper.save_checkpoint()
+        """Older versions wrote one when a run failed before its first series."""
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump({"completed_links": [], "mode": "new_only", "series_data": []}, fh)
         assert scraper.load_checkpoint() is False, "nothing completed means there is nothing to resume"
 
     def test_a_legacy_bare_list_checkpoint_still_loads(self, scraper):

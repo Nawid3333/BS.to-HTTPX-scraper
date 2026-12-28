@@ -23,6 +23,8 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import urlparse
 
+import httpx
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src import genre_stats  # noqa: E402
@@ -482,6 +484,20 @@ class RefreshThatNeverStartedTests(_FlowTest):
             self.assertEqual(fh.read(), before)
         self.assertIn("left unchanged", out)
         self.assertNotIn("series recorded", out)
+
+    def test_a_site_that_is_down_is_reported_without_a_traceback(self):
+        self._seed()
+
+        async def down(_self, verify=True):
+            raise httpx.ConnectTimeout("")
+
+        with (
+            mock.patch.object(genre_stats.BsToScraper, "_create_logged_in_client", down),
+            self.assertLogs(genre_stats.logger, "ERROR") as logs,
+        ):
+            out = self.run_capturing(genre_stats.scrape_genres, "https://example.test")
+        self.assertIn("Genre scrape failed: no answer in time (ConnectTimeout)", out)
+        self.assertEqual([record.exc_info for record in logs.records], [None])
 
     def test_a_refresh_keeps_each_old_label_until_a_page_replaces_it(self):
         self._seed()

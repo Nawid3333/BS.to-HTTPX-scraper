@@ -1,0 +1,167 @@
+"""How a run reports a site that cannot be reached.
+
+On 2026-12-28 s.to took no connections for twenty seconds. The run stopped, as
+it should, but reported it as a bug: a hundred lines of traceback, an error
+that ended in "Login page fetch failed: " because httpx raises its timeouts
+without text, and an empty checkpoint that the menu offered to resume and the
+run then said did not exist.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from unittest import mock
+
+import httpx
+import pytest
+
+import main
+import src.scraper as sc
+from src.scraper import SiteRequestError
+
+from src.scraper import BsToScraper as Scraper  # isort: skip
+
+LINK = "/serie/alpha"
+
+
+@pytest.fixture
+def scraper(tmp_path):
+    """A scraper whose every state file lives in tmp_path."""
+    instance = Scraper()
+    instance.site_url = "https://site.test"
+    instance.checkpoint_file = str(tmp_path / ".scrape_checkpoint.json")
+    instance.failed_file = str(tmp_path / ".failed_series.json")
+    instance.ignore_file = str(tmp_path / ".ignored_series.json")
+    instance.pause_file = str(tmp_path / ".pause_scraping")
+    return instance
+
+
+def _fail_with(scraper, exc):
+    async def fail(**_kwargs):
+        raise exc
+
+    scraper._async_run = fail
+
+
+def _run_from_menu(scraper):
+    """What a menu option does, with `scraper` standing in for the one it builds."""
+    with (
+        mock.patch.object(main, "BsToScraper", return_value=scraper),
+        mock.patch.object(main, "ACTIVE_SITE_URL", "https://site.test"),
+    ):
+        return main._run_scrape_and_save(run_kwargs={}, description="d", success_msg="s", no_data_msg="n")
+
+
+class TestErrorText:
+    def test_a_timeout_without_text_names_itself(self):
+        assert sc.error_text(httpx.ConnectTimeout("")) == "no answer in time (ConnectTimeout)"
+
+    def test_any_other_error_without_text_names_itself(self):
+        assert sc.error_text(httpx.ReadError("")) == "ReadError"
+
+    def test_an_error_with_text_keeps_it(self):
+        assert sc.error_text(httpx.ConnectError("dropped")) == "dropped"
+
+    def test_a_series_that_timed_out_is_listed_with_a_reason(self, scraper):
+        async def timeout(*_args, **_kwargs):
+            raise httpx.ReadTimeout("")
+
+        scraper._get = timeout
+        info = {"title": "Alpha", "link": LINK, "url": f"https://site.test{LINK}"}
+        result = asyncio.run(scraper._scrape_one_series(None, info))
+        assert result["_error_reason"] == "no answer in time (ReadTimeout)"
+
+
+class TestLoginThatGetsNoAnswer:
+    def test_the_error_says_what_happened(self, scraper):
+        def no_answer(_request):
+            raise httpx.ConnectTimeout("")
+
+        async def login():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(no_answer)) as client:
+                await scraper._login_client(client)
+
+        with pytest.raises(SiteRequestError, match=r"Login page fetch failed: no answer in time \(ConnectTimeout\)"):
+            asyncio.run(login())
+
+
+class TestOutageIsNotABug:
+    def test_an_outage_logs_no_traceback(self, scraper, caplog):
+        _fail_with(scraper, SiteRequestError("Login page fetch failed: no answer in time (ConnectTimeout)"))
+        with caplog.at_level(logging.DEBUG), pytest.raises(SiteRequestError):
+            scraper.run()
+        assert not [record for record in caplog.records if record.exc_info]
+
+    def test_a_dropped_request_outside_the_login_is_an_outage_too(self, scraper, caplog):
+        _fail_with(scraper, httpx.ReadTimeout(""))
+        with caplog.at_level(logging.DEBUG), pytest.raises(SiteRequestError, match="ReadTimeout"):
+            scraper.run()
+        assert not [record for record in caplog.records if record.exc_info]
+
+    def test_a_real_bug_still_logs_its_traceback(self, scraper, caplog):
+        _fail_with(scraper, KeyError("boom"))
+        with caplog.at_level(logging.DEBUG), pytest.raises(KeyError):
+            scraper.run()
+        assert [record for record in caplog.records if record.exc_info]
+
+    def test_the_menu_reports_a_network_error(self, scraper, capsys):
+        _fail_with(scraper, httpx.ConnectTimeout(""))
+        assert _run_from_menu(scraper) is None
+        out = capsys.readouterr().out
+        assert "Network error occurred: no answer in time (ConnectTimeout)" in out
+        assert "Unexpected error" not in out
+        assert "checkpoint" not in out, "nothing was scraped, so there is nothing to resume"
+
+    def test_the_menu_says_when_there_is_something_to_resume(self, scraper, capsys):
+        async def fail_midway(**_kwargs):
+            scraper.completed_links = {LINK}
+            scraper.series_data = [{"title": "Alpha", "link": LINK, "total_episodes": 1}]
+            raise httpx.ConnectTimeout("")
+
+        scraper._async_run = fail_midway
+        _run_from_menu(scraper)
+        assert "kept in the checkpoint" in capsys.readouterr().out
+        with open(scraper.checkpoint_file, encoding="utf-8") as fh:
+            assert json.load(fh)["completed_links"] == [LINK]
+
+
+class TestEmptyCheckpoint:
+    def test_a_run_that_got_nowhere_leaves_none(self, scraper):
+        _fail_with(scraper, SiteRequestError("down"))
+        with pytest.raises(SiteRequestError):
+            scraper.run(checkpoint_mode="new_only")
+        assert not os.path.exists(scraper.checkpoint_file)
+
+    def test_one_left_by_an_older_version_is_not_offered(self, tmp_path):
+        payload = {"completed_links": [], "mode": "new_only", "series_data": []}
+        (tmp_path / ".scrape_checkpoint.json").write_text(json.dumps(payload), encoding="utf-8")
+        assert Scraper.get_checkpoint_mode(str(tmp_path)) is None
+
+    def test_an_unreadable_checkpoint_is_not_replaced_by_nothing(self, scraper):
+        """A resume that could not read the file and then failed must not wipe it."""
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        _fail_with(scraper, SiteRequestError("down"))
+        with pytest.raises(SiteRequestError):
+            scraper.run(resume_only=True)
+        with open(scraper.checkpoint_file, encoding="utf-8") as fh:
+            assert fh.read() == "{not json"
+
+
+class TestPauseMessage:
+    def test_a_pause_before_the_first_result_promises_no_resume(self, scraper, capsys):
+        _fail_with(scraper, sc.ScrapingPausedError("paused"))
+        _run_from_menu(scraper)
+        out = capsys.readouterr().out
+        assert "nothing to resume" in out
+        assert "preserved" not in out
+
+    def test_a_pause_with_results_can_be_resumed(self, scraper, capsys):
+        scraper.completed_links = {LINK}
+        _fail_with(scraper, sc.ScrapingPausedError("paused"))
+        _run_from_menu(scraper)
+        assert "checkpoint preserved for resume" in capsys.readouterr().out
+        assert os.path.exists(scraper.checkpoint_file)
