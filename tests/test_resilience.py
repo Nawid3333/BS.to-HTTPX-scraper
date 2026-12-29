@@ -1860,6 +1860,33 @@ class TestAFailedReloginKeepsTheSharedSession(QuietCase):
                 self.assertNotIn("session expired", result["_error_reason"])
                 self.assertEqual(scraper._relogin_count, logins, "an unanswered check is no login attempt")
 
+    def test_workers_waiting_for_a_check_that_got_no_answer_are_told(self):
+        """They were told the session was fine and blamed it for what the outage did."""
+        scraper = SCRAPER_CLS()
+        checks = []
+
+        async def no_answer(_client):
+            checks.append(1)
+            await asyncio.sleep(0)
+            raise sc.SiteRequestError("HTTP 503")
+
+        async def valid(_client):
+            await asyncio.sleep(0)
+            return True
+
+        async def three_workers(check):
+            scraper._session_still_valid = check
+            relogins = (scraper._relogin_shared_client(object()) for _ in range(3))
+            return await asyncio.gather(*relogins, return_exceptions=True)
+
+        async def run():
+            return await three_workers(no_answer), await three_workers(valid)
+
+        down, back = asyncio.run(run())
+        self.assertEqual([(type(result), str(result)) for result in down], [(sc.SiteRequestError, "HTTP 503")] * 3)
+        self.assertLess(len(checks), 3, "a worker that waited for a check does not repeat it")
+        self.assertEqual(back, [True] * 3, "the outage is over, for the waiting ones too")
+
     def test_a_login_that_did_not_take_leaves_the_session_open(self):
         recovered, client = self._relogin(_FakeSite(session=False, login_works=False))
         self.assertFalse(recovered)

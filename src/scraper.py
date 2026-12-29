@@ -1137,6 +1137,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         # workers that queued behind it reuse that result instead of repeating
         # it. Separate from _relogin_count, which counts only real logins.
         self._session_generation = 0
+        # Set when the last session check or login got no answer; see _relogin_shared_client.
+        self._session_outage: SiteRequestError | None = None
         # Set once the login cap is spent and the session still reads logged
         # out, so the rest of the run stops re-checking a session known dead.
         self._session_dead = False
@@ -2326,32 +2328,43 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             return False
         async with self._client_lock:
             if self._session_generation != generation:
+                if self._session_outage is not None:
+                    raise SiteRequestError(error_text(self._session_outage))
                 return True  # someone else just refreshed or confirmed it
             self._session_generation += 1
-            # A page rendered anonymous does not mean the session expired: on
-            # bs.to it was a transient flicker every time (#4), and each login
-            # POST sent into a live session is exactly the traffic that made a
-            # sibling site refuse logins. Check the session on the same page a
-            # login is verified against; only a session that really reads as
-            # logged out gets a login, and only those count against the cap.
-            if await self._session_still_valid(client):
-                logger.info("A page came back logged out but the session is still valid; not logging in again")
-                return True
-            if self._relogin_count >= _MAX_RELOGINS:
-                self._session_dead = True
-                return False
-            self._relogin_count += 1
+            self._session_outage = None
             try:
-                await self._login_client(client)
-                logger.warning("Session had expired; logged back in (attempt %d)", self._relogin_count)
-                return True
-            except Exception as exc:  # pylint: disable=broad-exception-caught
-                logger.error("Re-login after session expiry failed: %s", error_text(exc))
-                if isinstance(exc, SiteRequestError):
-                    raise
-                if not isinstance(exc, RuntimeError):  # a RuntimeError is a rejected login
-                    _log_traceback()
-                return False
+                return await self._confirm_or_renew_session(client)
+            except SiteRequestError as exc:
+                self._session_outage = exc
+                raise
+
+    async def _confirm_or_renew_session(self, client) -> bool:
+        """The check and, if needed, the login of _relogin_shared_client, which holds the lock."""
+        # A page rendered anonymous does not mean the session expired: on
+        # bs.to it was a transient flicker every time (#4), and each login
+        # POST sent into a live session is exactly the traffic that made a
+        # sibling site refuse logins. Check the session on the same page a
+        # login is verified against; only a session that really reads as
+        # logged out gets a login, and only those count against the cap.
+        if await self._session_still_valid(client):
+            logger.info("A page came back logged out but the session is still valid; not logging in again")
+            return True
+        if self._relogin_count >= _MAX_RELOGINS:
+            self._session_dead = True
+            return False
+        self._relogin_count += 1
+        try:
+            await self._login_client(client)
+            logger.warning("Session had expired; logged back in (attempt %d)", self._relogin_count)
+            return True
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.error("Re-login after session expiry failed: %s", error_text(exc))
+            if isinstance(exc, SiteRequestError):
+                raise
+            if not isinstance(exc, RuntimeError):  # a RuntimeError is a rejected login
+                _log_traceback()
+            return False
 
     async def _acquire_client(self):
         """Hand out the single logged-in session that every worker shares.
@@ -3298,7 +3311,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             # most: without this the run's scraped series and failed list were
             # both discarded and the next run started over from the last
             # checkpoint interval. Persist, then re-raise unchanged.
-            logger.exception("Unexpected error during scrape — saving partial progress")
+            logger.exception("Unexpected error during scrape — saving partial progress", extra=term.FILE_ONLY)
             self.save_checkpoint()
             if self.failed_links:
                 self.save_failed_series()

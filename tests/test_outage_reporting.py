@@ -251,6 +251,13 @@ class TestOutageIsNotABug:
         assert "Network error" not in out
         assert [r for r in caplog.records if r.getMessage().startswith("File error") and r.exc_info]
 
+    def test_a_bug_in_the_scrape_is_one_line_on_the_console(self, scraper, capsys, caplog):
+        _fail_with(scraper, KeyError("boom"))
+        _run_from_menu(scraper)
+        assert capsys.readouterr().out.count("Unexpected error: 'boom'") == 1
+        assert [r for r in caplog.records if r.exc_info]
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR and main._console_handler.filter(r)]
+
     def test_a_bug_after_the_scrape_leaves_its_traceback_in_the_log_file(self, scraper, capsys, caplog):
         async def nothing(**_kwargs):
             return None
