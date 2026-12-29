@@ -1325,13 +1325,12 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         keep that one: the failed list is written with it.
         """
         with self._lock:
-            # A second Ctrl+C can leave this thread behind the run's last save,
+            # A run that is cut short can leave this thread behind its last save,
             # which holds everything already and must not be replaced by less.
             if not self.checkpointing or self._checkpoint_saved:
                 return
-            # The workers go on meanwhile. They add a series' link last, after
-            # its result or failure, so with the links read first none of them
-            # is without either.
+            # Links first: a worker adds a series' link last, after its result or
+            # its failure, so none of those read here is without either.
             completed = set(self.completed_links)
             failed = {entry.get("link") for entry in list(self.failed_links) if isinstance(entry, dict)}
             new_results = results[self._journaled :]
