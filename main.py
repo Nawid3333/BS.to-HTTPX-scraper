@@ -1198,7 +1198,7 @@ def _print_resume_hint(scraper, saved_text):
     if scraper.resumable:
         print(saved_text)
     elif scraper.earlier_checkpoint:
-        print("→ The last save failed, but an earlier checkpoint is there; a resume repeats what came after it.")
+        print("→ An earlier checkpoint is still there; a resume starts from it and repeats what came after.")
     elif scraper.checkpointing and scraper.finished_links:
         print("⚠ What was scraped so far could not be saved; see the error above.")
 
@@ -1210,9 +1210,7 @@ def _print_paused(scraper):
     elif scraper is not None and not scraper.checkpointing:
         print("\n⚠ Scraping was paused — this kind of run keeps no checkpoint; start it again to finish.")
     elif scraper is not None and scraper.earlier_checkpoint:
-        print(
-            "\n⚠ Scraping was paused — its last save failed. A resume starts from an earlier one and repeats some work."
-        )
+        print("\n⚠ Scraping was paused — an earlier checkpoint is still there; a resume repeats what came after it.")
     elif scraper is not None and scraper.finished_links:
         print("\n⚠ Scraping was paused — but its checkpoint could not be saved; see the error above.")
     else:

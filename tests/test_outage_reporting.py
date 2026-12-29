@@ -376,7 +376,7 @@ class TestOutageIsNotABug:
         with mock.patch.object(sc, "atomic_write_json", wraps=sc.atomic_write_json) as write:
             _run_from_menu(scraper)
         out = capsys.readouterr().out
-        assert "earlier checkpoint is there" in out
+        assert "earlier checkpoint is still there" in out
         assert "kept in the checkpoint" not in out
         assert Scraper.get_checkpoint_mode(os.path.dirname(scraper.checkpoint_file)) == "new_only"
 
@@ -436,10 +436,22 @@ class TestPauseMessage:
         assert "could not be saved" in out
         assert "preserved" not in out
 
+    @pytest.mark.parametrize("error", [sc.ScrapingPausedError("paused"), SiteRequestError("down")])
+    def test_an_old_checkpoint_that_could_not_be_deleted_is_no_failed_save(self, scraper, capsys, error):
+        """The run stopped before its first result, so it had nothing to save."""
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump({"completed_links": [LINK], "mode": "new_only", "series_data": [{"link": LINK}]}, fh)
+        _fail_with(scraper, error)
+        with mock.patch.object(sc.os, "remove", side_effect=PermissionError("locked")):
+            _run_from_menu(scraper)
+        out = capsys.readouterr().out
+        assert "earlier checkpoint is still there" in out
+        assert "failed" not in out
+
     def test_a_resumed_run_whose_save_fails_points_to_the_checkpoint_it_came_from(self, scraper, capsys):
         with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
             json.dump({"completed_links": [LINK], "mode": "new_only", "series_data": [{"link": LINK}]}, fh)
         _fail_with(scraper, sc.ScrapingPausedError("paused"))
         with mock.patch.object(sc, "atomic_write_json", side_effect=OSError("disk full")):
             _run_from_menu(scraper, resume_only=True)
-        assert "starts from an earlier one and repeats some work" in capsys.readouterr().out
+        assert "a resume repeats what came after it" in capsys.readouterr().out

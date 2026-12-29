@@ -1241,11 +1241,10 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
 
     @property
     def earlier_checkpoint(self) -> bool:
-        """True when the last save failed but an older checkpoint survived it.
+        """True when this run's last save is not on disk, but an older checkpoint is.
 
-        A periodic save, or the checkpoint this run was resumed from: the
-        failed write leaves that file as it was, so a resume works and
-        repeats what came after it.
+        A periodic save, the checkpoint this run was resumed from, or one that
+        could not be deleted: a resume works and repeats what came after it.
         """
         return self.checkpointing and self._checkpoint_on_disk and not self._checkpoint_saved
 
@@ -2359,8 +2358,12 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             logger.warning("Session had expired; logged back in (attempt %d)", self._relogin_count)
             return True
         except Exception as exc:  # pylint: disable=broad-exception-caught
-            logger.error("Re-login after session expiry failed: %s", error_text(exc))
-            if isinstance(exc, SiteRequestError):
+            # An outage becomes the series' own error, which the console shows.
+            outage = isinstance(exc, SiteRequestError)
+            logger.error(
+                "Re-login after session expiry failed: %s", error_text(exc), extra=term.FILE_ONLY if outage else None
+            )
+            if outage:
                 raise
             if not isinstance(exc, RuntimeError):  # a RuntimeError is a rejected login
                 _log_traceback()

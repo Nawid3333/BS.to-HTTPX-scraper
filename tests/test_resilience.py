@@ -19,6 +19,7 @@ import contextlib
 import copy
 import io
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -1855,8 +1856,10 @@ class TestAFailedReloginKeepsTheSharedSession(QuietCase):
                 fake.only_login_is_down = only_login
                 scraper = SCRAPER_CLS()
                 info = {"title": "Show", "link": fake.series_path, "url": site.SERIES_URL}
-                result = asyncio.run(scraper._scrape_one_series(fake.client(), info))
+                with self.assertLogs(sc.logger, "DEBUG") as logs:
+                    result = asyncio.run(scraper._scrape_one_series(fake.client(), info))
                 self.assertIn("503", result["_error_reason"])
+                self.assertFalse([r for r in logs.records if r.levelno >= logging.ERROR and sc.term.for_console(r)])
                 self.assertNotIn("session expired", result["_error_reason"])
                 self.assertEqual(scraper._relogin_count, logins, "an unanswered check is no login attempt")
 
