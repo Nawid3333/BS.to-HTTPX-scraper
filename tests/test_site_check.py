@@ -335,6 +335,18 @@ class UnreachableTests(unittest.TestCase):
         self.assertEqual(results["season page"].status, UNREACHABLE)
         self.assertEqual(site_check.exit_code(list(results.values())), 2)
 
+    def test_a_login_that_gets_no_answer_is_unreachable_not_rejected(self):
+        class NoAnswerToTheLogin(FakeSite):
+            def __call__(self, request):
+                if request.method == "POST":
+                    raise httpx.ConnectTimeout("", request=request)
+                return super().__call__(request)
+
+        _host, results = run(NoAnswerToTheLogin(), credentials=True)
+        self.assertEqual(results["login"].status, UNREACHABLE)
+        self.assertIn("ConnectTimeout", results["login"].detail)
+        self.assertEqual(site_check.exit_code(list(results.values())), 2)
+
     def test_a_failure_outranks_an_unreachable_page(self):
         results = [site_check.Result("a", UNREACHABLE, ""), site_check.Result("b", FAIL, "")]
         self.assertEqual(site_check.exit_code(results), 1)

@@ -25,6 +25,8 @@ import time
 from datetime import datetime
 from typing import Protocol
 
+import httpx
+
 from config.config import DATA_DIR, NUM_WORKERS, SERIES_INDEX_FILE, SITE_URL
 from src import term
 from src.atomic_io import atomic_write_json
@@ -32,11 +34,13 @@ from src.index_manager import IndexManager, get_episode_counts, paginate_list
 from src.scraper import (
     BsToScraper,
     ProgressWriter,
+    SiteRequestError,
     _extract_title,
     _first,
     _hc,
     _is_logged_in,
     _stripped_text,
+    error_text,
     make_doc,
 )
 from src.term import cinput as input
@@ -303,7 +307,7 @@ async def _scrape_async(site_url: str | None, data: dict, state: dict, *, refetc
                 except Exception as exc:  # noqa: BLE001 - one bad page must never end the run
                     ok = False
                     state["failed"] += 1
-                    logger.debug("Genre fetch failed for %s: %s", slug, exc)
+                    logger.debug("Genre fetch failed for %s: %s", slug, error_text(exc))
                 snapshot = None
                 async with lock:
                     if ok:
@@ -387,8 +391,12 @@ def scrape_genres(site_url: str | None = None) -> dict:
         interrupted = True
         if state["catalogue_fetched"]:
             print("\n⚠ Interrupted — saving progress so far...")
+    except (SiteRequestError, httpx.HTTPError) as exc:
+        # The site is down, not a bug: no traceback, as in the scraper's run().
+        print(f"\n✗ Genre scrape failed: {error_text(exc)}")
+        logger.error("Genre scrape failed: %s", error_text(exc), extra=term.FILE_ONLY)
     except Exception as exc:  # noqa: BLE001
-        print(f"\n✗ Genre scrape failed: {exc}")
+        print(f"\n✗ Genre scrape failed: {error_text(exc)}")
         logger.exception("Genre scrape failed")
     if not state["catalogue_fetched"]:
         # Nothing was fetched -- the login or the catalogue failed, or the run
@@ -406,6 +414,7 @@ def scrape_genres(site_url: str | None = None) -> dict:
     except OSError as exc:
         print(f"\n✗ Could not save genre data: {exc}")
         logger.exception("Failed to save %s", GENRE_INDEX_FILE)
+        return data
 
     elapsed = time.perf_counter() - state["start"]
     print(f"\n✓ {data['scraped_count']:,}/{data['catalogue_total']:,} series recorded in {elapsed:.0f}s")

@@ -245,8 +245,8 @@ def _is_scrape_result(entry):
     already scraped, and wherever the results were keyed by title the stub
     came last and won: a six-episode series was offered as a replacement with
     no episodes, and the save would have added it to the index with none.
-    "_error" placeholders are not results either; they stand in for a series
-    that failed so a checkpoint stays complete.
+    "_error" placeholders are not results either; they mark a series that
+    failed, and a checkpoint leaves them out.
     """
     return isinstance(entry, dict) and not entry.get("_error") and isinstance(entry.get("seasons"), list)
 
@@ -1989,8 +1989,8 @@ def confirm_and_save_changes(new_data, description="data", index_manager=None, *
 
     Returns (saved: bool, changes: dict | None): saved is True when the
     changes were saved or there were none, False when they were declined,
-    could not be saved, or all wait on a second read that did not confirm
-    them; changes is the diff of the series the index already
+    the user kept the file on disk, or all wait on a second read that did not
+    confirm them; changes is the diff of the series the index already
     held, None when nothing was diffed.
     """
     # Through an IndexManager either way. Without one this read the file raw:
@@ -2108,25 +2108,22 @@ def confirm_and_save_changes(new_data, description="data", index_manager=None, *
         return False, None
 
     previous = index_manager.series_index
-    try:
-        series_list = [_order_series_entry(series) for series in merged.values()]
-        index_manager.series_index = _key_series(series_list)
-        if not index_manager.save_index():
-            # The file on disk was not what this session loaded and the user
-            # kept it: the manager goes back to what it held.
-            index_manager.series_index = previous
-            return False, None
-        print(f"\u2713 Saved {len(series_list)} series to index")
-        logger.info(
-            "Saved %d series to %s",
-            len(series_list),
-            index_manager.index_file,
-        )
-        return True, changes
-    except Exception as exc:  # pylint: disable=broad-exception-caught
-        print(f"\u2717 Failed to save: {exc}")
-        logger.error("Failed to save index: %s", exc)
+    series_list = [_order_series_entry(series) for series in merged.values()]
+    index_manager.series_index = _key_series(series_list)
+    # A write that fails raises through to main.py, which then keeps the
+    # checkpoint: it is the only copy left of what this run read.
+    if not index_manager.save_index():
+        # The file on disk was not what this session loaded and the user
+        # kept it: the manager goes back to what it held.
+        index_manager.series_index = previous
         return False, None
+    print(f"\u2713 Saved {len(series_list)} series to index")
+    logger.info(
+        "Saved %d series to %s",
+        len(series_list),
+        index_manager.index_file,
+    )
+    return True, changes
 
 
 class IndexManager:
@@ -2345,7 +2342,7 @@ class IndexManager:
                 print(line)
         print(f"  Saving replaces it with this session's {len(self.series_index)} series: whatever only the")
         print(f"  file holds is lost (the replaced file is kept as {name}.bak1 for three more saves).")
-        print("  Answer n to save nothing and leave the file as it is.")
+        print("  Answer n to leave the file as it is; what was to be saved now is then lost.")
         return term.confirm(term.danger("Replace the index file anyway?") + term.dim(" (y/n): "))
 
     def save_index(self):

@@ -50,8 +50,13 @@ from src.index_manager import (
     get_episode_counts,
 )
 from src.scraper import (
+    UNKNOWN_CHECKPOINT_MODE,
+    UNREADABLE_CHECKPOINT,
     BsToScraper,
+    CheckpointUnreadableError,
     ScrapingPausedError,
+    SiteRequestError,
+    error_text,
 )
 from src.slug import slug_keys
 from src.term import cinput as input
@@ -79,6 +84,7 @@ _file_handler.setFormatter(term.PlainFormatter(_LOG_FORMAT))
 
 _console_handler = logging.StreamHandler(sys.stdout)
 _console_handler.setFormatter(term.ColorFormatter(_LOG_FORMAT))
+_console_handler.addFilter(term.for_console)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -96,6 +102,7 @@ logger = logging.getLogger(__name__)
 _SERIE_URL_RE = re.compile(r"/serie/[^/]+")
 
 _MODE_LABELS = {
+    UNKNOWN_CHECKPOINT_MODE: "type not recorded",
     "all_series": "Scrape all series",
     "new_only": "Scrape new series only",
     "unwatched": "Scrape unwatched series",
@@ -1138,6 +1145,12 @@ def show_menu():
     print("  0. Exit\n")
 
 
+def _discard_checkpoint():
+    """Delete the old checkpoint; say so if that failed, as the menu may offer it again."""
+    if not BsToScraper.discard_checkpoint(DATA_DIR):
+        print(term.warn("  ⚠ The old checkpoint could not be deleted. The first save of this run replaces it."))
+
+
 def _check_checkpoint(expected_mode=None):
     """Check for existing checkpoint, prompt to resume or discard.
 
@@ -1149,17 +1162,23 @@ def _check_checkpoint(expected_mode=None):
     saved_mode = BsToScraper.get_checkpoint_mode(DATA_DIR)
     if saved_mode is None:
         return {"ok": True, "resume": False}
+    if saved_mode == UNREADABLE_CHECKPOINT:
+        print("\n\u26a0 A checkpoint of an earlier run could not be read. A second try may work.\n")
+        if term.confirm(term.danger("Discard it and start fresh?") + term.dim(" (y/n): ")):
+            _discard_checkpoint()
+            return {"ok": True, "resume": False}
+        return {"ok": False, "resume": False}
 
     saved_label = _MODE_LABELS.get(saved_mode, saved_mode)
 
     # discard_checkpoint removes the checkpoint's journal along with it, so a
     # later resume cannot pick up results from the run thrown away here.
-    if expected_mode is None or saved_mode == expected_mode:
+    if expected_mode is None or saved_mode in (expected_mode, UNKNOWN_CHECKPOINT_MODE):
         print(f'\n\u26a0 Checkpoint found from a previous "{saved_label}" run!\n')
         if term.confirm("Resume from checkpoint? (y/n): "):
             return {"ok": True, "resume": True}
         if term.confirm(term.danger("Discard old checkpoint and start fresh?") + term.dim(" (y/n): ")):
-            BsToScraper.discard_checkpoint(DATA_DIR)
+            _discard_checkpoint()
             return {"ok": True, "resume": False}
         return {"ok": False, "resume": False}
 
@@ -1167,9 +1186,35 @@ def _check_checkpoint(expected_mode=None):
     print(f'\n\u26a0 A checkpoint exists from a different mode: "{saved_label}"')
     print(f'   You are about to run: "{expected_label}"\n')
     if term.confirm(term.danger("Discard the old checkpoint and continue?") + term.dim(" (y/n): ")):
-        BsToScraper.discard_checkpoint(DATA_DIR)
+        _discard_checkpoint()
         return {"ok": True, "resume": False}
     return {"ok": False, "resume": False}
+
+
+def _print_resume_hint(scraper, saved_text):
+    """After a run that was cut short: `saved_text`, or what a resume starts from instead."""
+    if scraper is None:
+        return
+    if scraper.resumable:
+        print(saved_text)
+    elif scraper.earlier_checkpoint:
+        print("→ An earlier checkpoint is still there; a resume starts from it and repeats what came after.")
+    elif scraper.checkpointing and scraper.finished_links:
+        print("⚠ What was scraped so far could not be saved; see the error above.")
+
+
+def _print_paused(scraper):
+    """Say that a run was paused, and whether it can be resumed."""
+    if scraper is not None and scraper.resumable:
+        print("\n⚠ Scraping was paused — checkpoint preserved for resume.")
+    elif scraper is not None and not scraper.checkpointing:
+        print("\n⚠ Scraping was paused — this kind of run keeps no checkpoint; start it again to finish.")
+    elif scraper is not None and scraper.earlier_checkpoint:
+        print("\n⚠ Scraping was paused — an earlier checkpoint is still there; a resume repeats what came after it.")
+    elif scraper is not None and scraper.finished_links:
+        print("\n⚠ Scraping was paused — but its checkpoint could not be saved; see the error above.")
+    else:
+        print("\n⚠ Scraping was paused — there is nothing to resume yet; start it again.")
 
 
 def _run_scrape_and_save(
@@ -1195,9 +1240,8 @@ def _run_scrape_and_save(
             active_site_url = scraper.site_url
         scraper.run(**run_kwargs)
 
-        # scraper.series_data may include "_error" placeholder entries (kept
-        # so checkpoint data stays complete across pauses/resumes) alongside
-        # genuine results, so gate on entries that actually succeeded rather
+        # scraper.series_data may include "_error" placeholder entries
+        # alongside genuine results, so gate on entries that actually succeeded rather
         # than on the raw list -- otherwise a run where every series failed
         # (e.g. all retries failing again) is misreported as a success below.
         successful_data = [s for s in scraper.series_data if isinstance(s, dict) and not s.get("_error")]
@@ -1251,10 +1295,8 @@ def _run_scrape_and_save(
         # paused run the user still means to resume.
         if not scraper.paused:
             scraper.clear_checkpoint()
-        elif scraper.checkpointing:
-            print("\n\u26a0 Scraping was paused \u2014 checkpoint preserved for resume.")
         else:
-            print("\n\u26a0 Scraping was paused \u2014 this kind of run keeps no checkpoint; start it again to finish.")
+            _print_paused(scraper)
 
         if scraper.failed_links:
             print(f"\n\u26a0 {len(scraper.failed_links)} series failed during scraping.")
@@ -1265,7 +1307,7 @@ def _run_scrape_and_save(
 
         return scraper
     except ScrapingPausedError:
-        print("\n⚠ Scraping was paused — checkpoint preserved for resume.")
+        _print_paused(scraper)
         logger.info("%s paused — returning to menu", description)
         if scraper is not None and scraper.failed_links:
             print(f"\n⚠ {len(scraper.failed_links)} series failed.")
@@ -1274,27 +1316,29 @@ def _run_scrape_and_save(
     except (KeyboardInterrupt, SystemExit):
         print("\n⚠ Scraping interrupted by Ctrl+C")
         if scraper is not None and scraper.series_data:
-            scraper.save_checkpoint(include_data=True)
+            scraper.save_checkpoint()
             scraper.save_failed_series()
-            print("✓ Checkpoint saved — resume with option 1/2/3/5/6.")
+            _print_resume_hint(scraper, "✓ Checkpoint saved — resume with option 1/2/3/5/6.")
         if scraper is not None and scraper.failed_links:
             print(f"\n⚠ {len(scraper.failed_links)} series failed.")
             print("→ Use option 6 (Retry failed series) to rescrape these later.")
         return scraper
+    except CheckpointUnreadableError:
+        # load_checkpoint logged the reason.
+        print("\n✗ The checkpoint could not be read, so nothing was scraped. It is left as it was.")
+        print(term.dim("  Try again; if it stays unreadable, the menu offers to discard it."))
+    except (SiteRequestError, ConnectionError, TimeoutError) as exc:
+        print(f"\n✗ Network error occurred: {error_text(exc)}")
+        _print_resume_hint(scraper, "→ What was scraped so far is kept in the checkpoint; run it again to resume.")
+        logger.error("Network error in %s: %s", description, error_text(exc), extra=term.FILE_ONLY)
     except OSError as exc:
-        print(f"\n✗ Network error occurred: {exc}")
-        logger.error(
-            "Network error in %s: %s",
-            description,
-            exc,
-        )
+        # Saving the index, say, on a full disk: nothing to do with the site.
+        print(f"\n✗ A file could not be read or written: {error_text(exc)}")
+        _print_resume_hint(scraper, "→ What was scraped so far is kept in the checkpoint; run it again to resume.")
+        logger.exception("File error in %s", description, extra=term.FILE_ONLY)
     except Exception as exc:  # pylint: disable=broad-exception-caught
-        print(f"\n✗ Unexpected error: {exc}")
-        logger.error(
-            "Unexpected error in %s: %s",
-            description,
-            exc,
-        )
+        print(f"\n✗ Unexpected error: {error_text(exc)}")
+        logger.exception("Unexpected error in %s", description, extra=term.FILE_ONLY)
     return None
 
 

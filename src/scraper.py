@@ -149,9 +149,7 @@ def _account_name_from_doc(doc) -> str | None:
 
 
 # ── Transient-failure handling ──────────────────────────────────────────────
-# Status codes worth a second attempt. A 404 is a real answer about a real
-# series and must never be retried; these are the site saying "not now".
-_RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+# How often a request is tried in all; see _get and _is_outage_status.
 _MAX_ATTEMPTS = 3
 # How many times one run may recover from a mid-run session expiry.
 _MAX_RELOGINS = 3
@@ -423,6 +421,38 @@ def _retry_after_seconds(resp) -> float | None:
 # BsToScraper._write_periodic_checkpoint for why.
 
 
+def _is_outage_status(status_code: int) -> bool:
+    """True for the site saying "not now": worth a second attempt, and no verdict on a login.
+
+    A 404 is a real answer about a real series and must never be retried.
+    """
+    return status_code == 429 or status_code >= 500
+
+
+def error_text(exc: BaseException) -> str:
+    """What went wrong, for a message or a failed-list reason; never empty.
+
+    httpx raises its timeouts without any text, so a site that could not be
+    reached was reported as "Login page fetch failed: " and nothing more.
+    """
+    text = str(exc).strip()
+    if text:
+        return text
+    name = type(exc).__name__
+    return f"no answer in time ({name})" if isinstance(exc, httpx.TimeoutException) else name
+
+
+def _log_traceback() -> None:
+    """The traceback of the error being handled, for the log file only: the console had its line."""
+    logger.error("Traceback of that error:", exc_info=True, extra=term.FILE_ONLY)
+
+
+def _log_traceback_of_a_bug(exc: BaseException) -> None:
+    """_log_traceback, unless `exc` is an outage: its one line says it all."""
+    if not isinstance(exc, (SiteRequestError, httpx.HTTPError)):
+        _log_traceback()
+
+
 def _journal_path(checkpoint_file: str) -> str:
     """Where a checkpoint keeps the results its periodic saves have recorded."""
     return os.path.splitext(checkpoint_file)[0] + ".journal.jsonl"
@@ -452,7 +482,8 @@ def _read_journal(path: str) -> list[dict]:
 
     A line that does not parse is the tail a crash cut off mid-append, and is
     skipped: the checkpoint never named its link, so the series it belonged
-    to is simply scraped again.
+    to is simply scraped again. A journal that is there but cannot be read
+    raises OSError: read as empty, it would make every series look undone.
     """
     entries: list[dict] = []
     try:
@@ -469,10 +500,14 @@ def _read_journal(path: str) -> list[dict]:
                     entries.append(entry)
     except FileNotFoundError:
         return []
-    except OSError as exc:
-        logger.error("Could not read the checkpoint journal %s: %s", path, exc)
-        return []
     return entries
+
+
+# What get_checkpoint_mode says of a checkpoint that names no run type (older
+# versions wrote such files), and of one it could not read. Either may hold a
+# run's results, so the menu asks before a new run replaces it.
+UNKNOWN_CHECKPOINT_MODE = "unknown"
+UNREADABLE_CHECKPOINT = "unreadable"
 
 
 def _merge_checkpoint_results(saved: list, journaled: list, completed: set) -> list:
@@ -482,13 +517,16 @@ def _merge_checkpoint_results(saved: list, journaled: list, completed: set) -> l
     taken. A line can be on disk for a series the checkpoint never named --
     the run died between the two writes -- and that series is scraped again,
     so keeping its line as well would put it in the results twice. A link
-    journaled more than once keeps its latest line.
+    journaled more than once keeps its latest line. One the checkpoint itself
+    holds keeps that: a full save is written after the journal, which is still
+    there only if the run died, or could not delete it, right after.
     """
     merged = list(saved or [])
     position = {entry.get("link"): i for i, entry in enumerate(merged) if isinstance(entry, dict) and entry.get("link")}
+    in_checkpoint = set(position)
     for entry in journaled:
         link = entry.get("link")
-        if not link or link not in completed:
+        if not link or link not in completed or link in in_checkpoint:
             continue
         if link in position:
             merged[position[link]] = entry
@@ -496,6 +534,46 @@ def _merge_checkpoint_results(saved: list, journaled: list, completed: set) -> l
             position[link] = len(merged)
             merged.append(entry)
     return merged
+
+
+def _holds_result(entry) -> bool:
+    """True for a scraped series: not an error entry, nor a bare catalogue listing.
+
+    Versions up to 2.2.4 could add such listings (title, link, url) to a run's
+    results, so an old checkpoint may still hold one.
+    """
+    return isinstance(entry, dict) and not entry.get("_error") and isinstance(entry.get("seasons"), list)
+
+
+def _result_links(results: list) -> set:
+    """The links that have a result among `results`."""
+    return {s.get("link") for s in results if _holds_result(s)}
+
+
+def _read_checkpoint(checkpoint_file: str) -> tuple[set, list, str | None, bool]:
+    """What a resume starts from: (completed links, results, mode, whether the file held results).
+
+    The menu's offer and load_checkpoint both read it here, so a checkpoint is
+    offered only when it can be resumed.
+
+    A series counts as done only if its result is on disk. Older versions
+    listed failed ones as completed too, some wrote no results at all, and a
+    power cut can leave a link whose result was still on its way to the
+    journal. Skipping such a series would leave it out of the index without a
+    word, so all of them are scraped again.
+    """
+    with open(checkpoint_file, encoding="utf-8") as f:
+        data = json.load(f)
+    is_dict = isinstance(data, dict)
+    completed = set((data.get("completed_links") if is_dict else data) or [])
+    saved = [s for s in (data.get("series_data") if is_dict else None) or [] if _holds_result(s)]
+    journaled = []
+    if not completed <= _result_links(saved):
+        # Only then can the journal add something. A full save leaves none
+        # behind, and one it could not delete must not get in the way.
+        journaled = [entry for entry in _read_journal(_journal_path(checkpoint_file)) if not entry.get("_error")]
+    results = _merge_checkpoint_results(saved, journaled, completed)
+    return completed & _result_links(results), results, data.get("mode") if is_dict else None, bool(saved)
 
 
 # -- Constants -------------------------------------------------------
@@ -983,6 +1061,18 @@ class ScrapingPausedError(Exception):
     """Raised when a pause file is detected during scraping."""
 
 
+class CheckpointUnreadableError(Exception):
+    """The run was to resume a checkpoint that is there but cannot be read."""
+
+
+class SiteRequestError(RuntimeError):
+    """The site could not be reached, or answered with a server error.
+
+    An outage, not a bug: run() lets it through without logging a traceback,
+    and main.py reports it as a network error.
+    """
+
+
 class _AsyncGetClient(Protocol):
     """Subset of httpx.AsyncClient that only needs GET."""
 
@@ -1006,6 +1096,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         self.series_data: list[dict] = []
         self.all_discovered_series: list[dict] | None = None
         self.completed_links: set[str] = set()
+        # The completed links whose series ended in an error; see finished_links.
+        self._errored_links: set[str] = set()
         self.failed_links: list[dict] = []
         self.attempted_urls: set[str] = set()
 
@@ -1032,8 +1124,14 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         # runs have nothing worth resuming, and the checkpoint on disk belongs
         # to whichever paused run the user may still want to resume; see run().
         self.checkpointing = True
-        # How many leading entries of the run's results are already on disk,
-        # in the checkpoint or its journal; see _checkpoint_snapshot.
+        # Whether this run's last full save reached the disk, and whether any
+        # usable checkpoint is there; see resumable and earlier_checkpoint.
+        self._checkpoint_saved = False
+        self._checkpoint_on_disk = False
+        # load_checkpoint found a file and could not read it.
+        self._checkpoint_unreadable = False
+        # How many leading entries of the run's results are on disk already,
+        # in the checkpoint or its journal; see _write_periodic_checkpoint.
         self._journaled = 0
         self._use_parallel: bool = True
         self._lock = threading.Lock()
@@ -1046,6 +1144,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         # workers that queued behind it reuse that result instead of repeating
         # it. Separate from _relogin_count, which counts only real logins.
         self._session_generation = 0
+        # Set when the last session check or login got no answer; see _relogin_shared_client.
+        self._session_outage: SiteRequestError | None = None
         # Set once the login cap is spent and the session still reads logged
         # out, so the rest of the run stops re-checking a session known dead.
         self._session_dead = False
@@ -1083,27 +1183,30 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             ".scrape_checkpoint.json",
         )
         try:
-            if os.path.exists(cp_file):
-                with open(cp_file, encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, dict):
-                    return data.get("mode")
-        except Exception:  # pylint: disable=broad-exception-caught
-            pass
-        return None
+            completed, _results, mode, _results_in_file = _read_checkpoint(cp_file)
+        except FileNotFoundError:
+            return None
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.error("Could not read the checkpoint %s: %s", cp_file, error_text(exc), extra=term.FILE_ONLY)
+            return UNREADABLE_CHECKPOINT
+        # Without a completed link there is nothing to resume, so the
+        # menu must not offer it; load_checkpoint says no to it too.
+        return (mode or UNKNOWN_CHECKPOINT_MODE) if completed else None
 
     @staticmethod
-    def discard_checkpoint(data_dir):
+    def discard_checkpoint(data_dir) -> bool:
         """Delete a checkpoint and its journal -- the menu's "start fresh" answer.
 
         The two belong together: a journal left behind would hand a later
         resume the results of a run the user chose to throw away.
+        Returns False if the checkpoint is still there.
         """
         cp_file = os.path.join(data_dir, ".scrape_checkpoint.json")
         for path in (cp_file, _journal_path(cp_file)):
             with contextlib.suppress(OSError):
                 if os.path.exists(path):
                     os.remove(path)
+        return not os.path.exists(cp_file)
 
     # -- Checkpoint management ---------------------------------------
 
@@ -1123,26 +1226,60 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             if os.path.exists(self.checkpoint_journal):
                 os.remove(self.checkpoint_journal)
 
-    def _sync_save_checkpoint(self, include_data=False):
+    @property
+    def finished_links(self) -> set[str]:
+        """The links a resume may skip: attempted, and not ended in an error.
+
+        completed_links holds the failed ones too, so that no series is
+        scraped twice within one run. In a checkpoint they made a resume skip
+        every series an outage had cost and call it done.
+        """
+        return self.completed_links - self._errored_links
+
+    @property
+    def resumable(self) -> bool:
+        """True when a resume can pick this run up: its checkpoint is on disk.
+
+        Having finished some series is not enough. A save that failed, on a
+        full disk say, is only logged, so the messages that promise a resume
+        ask this instead of guessing from what is in memory.
+        """
+        return self.checkpointing and self._checkpoint_saved
+
+    @property
+    def earlier_checkpoint(self) -> bool:
+        """True when this run's last save is not on disk, but an older checkpoint is.
+
+        A periodic save, the checkpoint this run was resumed from, or one that
+        could not be deleted: a resume works and repeats what came after it.
+        """
+        return self.checkpointing and self._checkpoint_on_disk and not self._checkpoint_saved
+
+    def _sync_save_checkpoint(self):
         """Synchronous checkpoint writer; thread-safe.
 
-        With include_data the whole run's results go into the checkpoint
-        itself, which makes the journal redundant, so it is removed once that
-        write has landed. The final, pause and error paths save this way; the
-        frequent save during a run is _write_periodic_checkpoint.
+        The whole run's results go into the checkpoint itself, which makes the
+        journal redundant, so it is removed once that write has landed. The
+        final, pause and error paths save this way; the frequent save during a
+        run is _write_periodic_checkpoint.
 
-        A run that keeps no checkpoint (see run()) writes nothing at all.
+        A run that keeps no checkpoint (see run()) writes nothing at all, and
+        neither does one that has not finished a single series: a login that
+        failed used to leave an empty checkpoint, which the menu offered
+        to resume and load_checkpoint then reported as not found.
         """
         with self._lock:
-            if not self.checkpointing:
+            finished = self.finished_links & _result_links(self.series_data)
+            if not self.checkpointing or not finished:
                 return
             payload = {
-                "completed_links": list(self.completed_links),
+                "completed_links": list(finished),
                 "mode": self._checkpoint_mode,
                 "timestamp": time.time(),
+                # A failed series is scraped again on a resume, so its error
+                # entry must not be loaded beside the new result.
+                "series_data": [s for s in self.series_data if not (isinstance(s, dict) and s.get("_error"))],
             }
-            if include_data:
-                payload["series_data"] = self.series_data
             try:
                 # No backup here (unlike failed/ignore lists): this is the
                 # highest-frequency writer -- it can include the full
@@ -1151,68 +1288,73 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 # more than keeping a history of it.
                 atomic_write_json(self.checkpoint_file, payload, indent=None, backup=False)
             except Exception as e:
-                logger.error("Failed to save checkpoint: %s", e)
+                logger.error("Failed to save checkpoint: %s", error_text(e))
+                _log_traceback()
+                self._checkpoint_saved = False
                 return
-            if include_data:
-                self._discard_journal_locked()
-                self._journaled = len(self.series_data)
+            self._checkpoint_saved = True
+            self._checkpoint_on_disk = True
+            self._discard_journal_locked()
+            self._journaled = len(self.series_data)
 
-    def save_checkpoint(self, include_data=False):
+    def save_checkpoint(self):
         """Synchronous entry point for final/pause/error paths."""
-        self._sync_save_checkpoint(include_data=include_data)
+        self._sync_save_checkpoint()
 
-    def _checkpoint_snapshot(self, results: list) -> tuple[list, list, int]:
-        """What one periodic checkpoint records, taken in one step. Caller holds self._lock.
+    def _write_periodic_checkpoint(self, results: list) -> None:
+        """Journal the results not yet on disk, then record the finished links. Runs in a thread.
+
+        `results` is the run's own, still growing list. What to write is read
+        here, under the lock, and not handed over by the caller: the threads
+        can run in any order and a write can fail, and this way every save
+        writes all there is and none can put an older state over a newer one.
 
         The periodic checkpoint used to write completed_links and none of the
         results behind them. Only the final, pause and error paths wrote the
         data, so a run that ended any other way -- the console window closed,
         a crash, a power cut -- left a checkpoint naming hundreds of series as
         done with nothing to show for them. Resuming skipped every one, and
-        their results never reached the index. A resumed run's periodic save
-        did the same to the data its paused predecessor had saved.
-
-        Now the results since the last save travel with the links and are
-        journaled first (_write_periodic_checkpoint), and a link is recorded
-        only once its outcome is on disk. A series that failed is left out: its
-        failure lives only in memory until the run ends, so after a crash it is
-        simply tried again instead of being skipped with no trace on the failed
-        list.
-
-        Returns (links, new_results, start), where start is how far the journal
-        had got, so a failed write can hand the batch back.
-        """
-        start = self._journaled
-        new_results = list(results[start:])
-        self._journaled = len(results)
-        failed = {entry.get("link") for entry in self.failed_links if isinstance(entry, dict)}
-        links = [link for link in self.completed_links if link not in failed]
-        return links, new_results, start
-
-    def _write_periodic_checkpoint(self, links: list, new_results: list, start: int) -> None:
-        """Journal this batch's results, then record its links. Runs in a thread.
+        their results never reached the index.
 
         Appending is what keeps this cheap enough to do every CHECKPOINT_EVERY
         series. Writing the whole run's results each time would serialise a
         list that grows to the size of the index, under the GIL, on the core
-        the run is already bound by; the journal writes only this batch.
+        the run is already bound by; the journal gets only the new ones.
 
         The order is the guarantee: the results are fsynced before the
         checkpoint names their links, so a crash between the two leaves results
         nobody points at (dropped on load) rather than links with nothing
         behind them.
+
+        A series that failed is left out: its failure lives only in memory
+        until the run ends, so after a crash it is simply tried again instead
+        of being skipped with no trace on the failed list. The same goes for a
+        series without episodes, which is on that list too. A full save may
+        keep that one: the failed list is written with it.
         """
         with self._lock:
-            if not self.checkpointing:
+            # A run that is cut short can leave this thread behind its last save,
+            # which holds everything already and must not be replaced by less.
+            if not self.checkpointing or self._checkpoint_saved:
                 return
+            # Links first: a worker adds a series' link last, after its result or
+            # its failure, so none of those read here is without either.
+            completed = set(self.completed_links)
+            failed = {entry.get("link") for entry in list(self.failed_links) if isinstance(entry, dict)}
+            new_results = results[self._journaled :]
             if new_results:
                 try:
                     _append_journal(self.checkpoint_journal, new_results)
                 except OSError as e:
-                    logger.error("Failed to save checkpoint journal: %s", e)
-                    # Not on disk, so not done: the next snapshot takes them again.
-                    self._journaled = min(self._journaled, start)
+                    logger.error("Failed to save checkpoint journal: %s", error_text(e))
+                    _log_traceback()
                     return
+                self._journaled += len(new_results)
+            links = list(completed - failed)
+            if not links:
+                # Every series so far failed; they are tried again after a
+                # crash, so there is nothing a checkpoint could record.
+                return
             payload = {
                 "completed_links": links,
                 "mode": self._checkpoint_mode,
@@ -1221,40 +1363,35 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             try:
                 atomic_write_json(self.checkpoint_file, payload, indent=None, backup=False)
             except Exception as e:
-                logger.error("Failed to save checkpoint: %s", e)
+                logger.error("Failed to save checkpoint: %s", error_text(e))
+                _log_traceback()
+                return
+            self._checkpoint_on_disk = True
 
-    async def asave_periodic_checkpoint(self, links: list, new_results: list, start: int) -> None:
+    async def asave_periodic_checkpoint(self, results: list) -> None:
         """Offload the periodic checkpoint to a thread so the event loop stays free."""
         with self._profiler.phase("checkpoint"):
-            await asyncio.to_thread(self._write_periodic_checkpoint, links, new_results, start)
+            await asyncio.to_thread(self._write_periodic_checkpoint, results)
 
     def load_checkpoint(self) -> bool:
         with self._lock:
             try:
-                if not os.path.exists(self.checkpoint_file):
-                    return False
-                with open(self.checkpoint_file, encoding="utf-8") as f:
-                    data = json.load(f)
-                saved_data = None
-                if isinstance(data, dict):
-                    self.completed_links = set(data.get("completed_links", []))
-                    self._checkpoint_mode = data.get("mode")
-                    saved_data = data.get("series_data")
-                    if saved_data:
-                        self.series_data = saved_data
-                elif isinstance(data, list):
-                    self.completed_links = set(data)
-                self.series_data = _merge_checkpoint_results(
-                    self.series_data, _read_journal(self.checkpoint_journal), self.completed_links
-                )
+                self.completed_links, self.series_data, mode, results_in_file = _read_checkpoint(self.checkpoint_file)
+                # A file without a run type takes the one of the run that resumes it.
+                self._checkpoint_mode = mode or self._checkpoint_mode
                 # Results that came out of the checkpoint file itself exist
                 # nowhere else, and the next periodic save rewrites that file
                 # without them -- so they are journaled again first. Results
                 # read from the journal are already there.
-                self._journaled = 0 if saved_data else len(self.series_data)
-                return bool(self.completed_links)
+                self._journaled = 0 if results_in_file else len(self.series_data)
+                self._checkpoint_saved = False
+                self._checkpoint_on_disk = bool(self.completed_links)
+                return self._checkpoint_on_disk
+            except FileNotFoundError:
+                return False
             except Exception as e:
-                logger.error("Failed to load checkpoint: %s", e)
+                logger.error("Failed to load checkpoint: %s", error_text(e), extra=term.FILE_ONLY)
+                self._checkpoint_unreadable = True
                 return False
 
     def clear_checkpoint(self):
@@ -1268,11 +1405,18 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         with self._lock:
             if not self.checkpointing:
                 return
+            self._checkpoint_on_disk = False
+            self._checkpoint_saved = False
             try:
-                if os.path.exists(self.checkpoint_file):
-                    os.remove(self.checkpoint_file)
-            except OSError:
+                os.remove(self.checkpoint_file)
+            except FileNotFoundError:
                 pass
+            except OSError:
+                # Locked, say: it is still there, and so is the journal that may
+                # hold its results. The menu offers it again if they are enough.
+                with contextlib.suppress(Exception):
+                    self._checkpoint_on_disk = bool(_read_checkpoint(self.checkpoint_file)[0])
+                return
             self._discard_journal_locked()
 
     # -- Failed series management ------------------------------------
@@ -1293,9 +1437,9 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             atomic_write_json(self.failed_file, entries, backup=False)
         except Exception as exc:  # pylint: disable=broad-exception-caught
             logger.error(
-                "Failed to save failed series: %s",
-                exc,
+                "The failed list could not be saved, so a retry will miss failures of this run: %s", error_text(exc)
             )
+            _log_traceback()
 
     def save_failed_series(self):
         """Merge this run's failures into the persisted failed-series file.
@@ -1441,7 +1585,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                         print(f"  \u2713 {title}: still empty (no seasons \u2014 ignored)")
             except httpx.HTTPError as exc:
                 still_empty += 1
-                print(f"  \u2713 {title}: still unreachable ({exc} \u2014 ignored)")
+                print(f"  \u2713 {title}: still unreachable ({error_text(exc)} \u2014 ignored)")
 
         print(f"\u2192 Re-checked {len(ignored)} ignored: {now_available} now available, {still_empty} still empty")
 
@@ -1668,7 +1812,9 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         try:
             resp = await client.get(login_url)
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"Login page fetch failed: {exc}") from exc
+            raise SiteRequestError(f"Login page fetch failed: {error_text(exc)}") from exc
+        if _is_outage_status(resp.status_code):
+            raise SiteRequestError(f"Login page returned status {resp.status_code}")
         doc = make_doc(resp.text)
         token_input = _first(doc, ".//input[@name='security_token']") if doc is not None else None
         token = token_input.get("value", "") if token_input is not None else ""
@@ -1676,7 +1822,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             logger.warning("CSRF security_token not found on login page")
 
         try:
-            await client.post(
+            login_resp = await client.post(
                 login_url,
                 data={
                     "login[user]": USERNAME,
@@ -1686,7 +1832,9 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 follow_redirects=True,
             )
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"Login submission failed: {exc}") from exc
+            raise SiteRequestError(f"Login submission failed: {error_text(exc)}") from exc
+        if _is_outage_status(login_resp.status_code):
+            raise SiteRequestError(f"Login submission returned status {login_resp.status_code}")
 
         # Verify on a non-login page instead of trusting the login response.
         if not verify:
@@ -1698,7 +1846,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             # bad moment.
             verify_resp = await self._get(client, series_list_url)
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"Login could not be checked: {exc}") from exc
+            raise SiteRequestError(f"Login could not be checked: {error_text(exc)}") from exc
         verify_doc = make_doc(verify_resp.text)
         if verify_doc is None or not _is_logged_in(verify_doc):
             raise RuntimeError("Login failed \u2014 check credentials")
@@ -1793,7 +1941,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             except httpx.HTTPError as exc:
                 last_exc = exc
             else:
-                if resp.status_code not in _RETRY_STATUS:
+                if not _is_outage_status(resp.status_code):
                     self._rate_guard.reward()
                     return resp
                 if resp.status_code in (429, 503):
@@ -1806,7 +1954,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                     response=resp,
                 )
             if attempt < _MAX_ATTEMPTS:
-                logger.debug("Retrying %s (attempt %d/%d): %s", url, attempt, _MAX_ATTEMPTS, last_exc)
+                logger.debug("Retrying %s (attempt %d/%d): %s", url, attempt, _MAX_ATTEMPTS, error_text(last_exc))
                 await asyncio.sleep(delay)
                 delay *= 2
         assert last_exc is not None
@@ -1858,7 +2006,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         try:
             resp = await self._get(client, url)
         except httpx.HTTPError as exc:
-            return self._error_result(info, str(exc))
+            return self._error_result(info, error_text(exc))
 
         # One tree per series page, read several ways below. This parse used
         # to be a BeautifulSoup build and was the largest unmeasured cost in a
@@ -1891,11 +2039,15 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             # One shared session serves the whole run, so an expiry here would
             # otherwise fail every remaining series. Re-login once and retry
             # this page; only give up if the second look is still logged out.
-            if await self._relogin_shared_client(client):
+            try:
+                logged_back_in = await self._relogin_shared_client(client)
+            except SiteRequestError as exc:
+                return self._error_result(info, error_text(exc))
+            if logged_back_in:
                 try:
                     resp = await self._get(client, url)
                 except httpx.HTTPError as exc:
-                    return self._error_result(info, str(exc))
+                    return self._error_result(info, error_text(exc))
                 with self._profiler.phase("parse_series"):
                     retry_doc = make_doc(resp.text)
                 if retry_doc is not None:
@@ -1938,7 +2090,11 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         if self._any_season_logged_out(season_pages):
             season_pages = await self._reread_anonymous_seasons(client, season_links, season_pages)
         if self._any_season_logged_out(season_pages):
-            if await self._relogin_shared_client(client):
+            try:
+                logged_back_in = await self._relogin_shared_client(client)
+            except SiteRequestError as exc:
+                return self._error_result(info, error_text(exc))
+            if logged_back_in:
                 season_pages = self._parse_season_pages(await self._fetch_season_pages(client, season_links))
             if self._any_season_logged_out(season_pages):
                 logger.error("Season pages served logged out for %s", url)
@@ -1948,7 +2104,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             if isinstance(page, BaseException):
                 return self._error_result(
                     info,
-                    f"season {label} fetch failed: {page}",
+                    f"season {label} fetch failed: {error_text(page)}",
                 )
             logged_in, episodes, season_languages = page
             if episodes is not None and not logged_in:
@@ -2147,12 +2303,14 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
     async def _session_still_valid(self, client) -> bool:
         """True if the shared session still reads as logged in; False on any doubt.
 
-        Reads the page a login is verified against. Any failure to fetch or
-        parse it counts as "not valid", so the caller falls back to logging in
-        exactly as before.
+        Reads the page a login is verified against. A page that cannot be read
+        counts as "not valid", so the caller falls back to logging in. One the
+        site did not serve says nothing about the session: SiteRequestError.
         """
         try:
             resp = await self._get(client, _series_list_url(self.site_url))
+        except httpx.HTTPError as exc:
+            raise SiteRequestError(error_text(exc)) from exc
         except Exception:  # pylint: disable=broad-exception-caught
             return False
         doc = make_doc(resp.text)
@@ -2166,6 +2324,9 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         each fire their own login -- that is what made a sibling site start
         refusing logins outright -- so the lock plus the counter means the
         first one re-logs in and the rest simply reuse the result.
+
+        Raises SiteRequestError if the site does not answer: an outage, not an
+        expired session.
         """
         async with self._client_lock:
             generation = self._session_generation
@@ -2173,28 +2334,47 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             return False
         async with self._client_lock:
             if self._session_generation != generation:
+                if self._session_outage is not None:
+                    raise SiteRequestError(error_text(self._session_outage))
                 return True  # someone else just refreshed or confirmed it
             self._session_generation += 1
-            # A page rendered anonymous does not mean the session expired: on
-            # bs.to it was a transient flicker every time (#4), and each login
-            # POST sent into a live session is exactly the traffic that made a
-            # sibling site refuse logins. Check the session on the same page a
-            # login is verified against; only a session that really reads as
-            # logged out gets a login, and only those count against the cap.
-            if await self._session_still_valid(client):
-                logger.info("A page came back logged out but the session is still valid; not logging in again")
-                return True
-            if self._relogin_count >= _MAX_RELOGINS:
-                self._session_dead = True
-                return False
-            self._relogin_count += 1
+            self._session_outage = None
             try:
-                await self._login_client(client)
-                logger.warning("Session had expired; logged back in (attempt %d)", self._relogin_count)
-                return True
-            except Exception as exc:  # pylint: disable=broad-exception-caught
-                logger.error("Re-login after session expiry failed: %s", exc)
-                return False
+                return await self._confirm_or_renew_session(client)
+            except SiteRequestError as exc:
+                self._session_outage = exc
+                raise
+
+    async def _confirm_or_renew_session(self, client) -> bool:
+        """The check and, if needed, the login of _relogin_shared_client, which holds the lock."""
+        # A page rendered anonymous does not mean the session expired: on
+        # bs.to it was a transient flicker every time (#4), and each login
+        # POST sent into a live session is exactly the traffic that made a
+        # sibling site refuse logins. Check the session on the same page a
+        # login is verified against; only a session that really reads as
+        # logged out gets a login, and only those count against the cap.
+        if await self._session_still_valid(client):
+            logger.info("A page came back logged out but the session is still valid; not logging in again")
+            return True
+        if self._relogin_count >= _MAX_RELOGINS:
+            self._session_dead = True
+            return False
+        self._relogin_count += 1
+        try:
+            await self._login_client(client)
+            logger.warning("Session had expired; logged back in (attempt %d)", self._relogin_count)
+            return True
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            # An outage becomes the series' own error, which the console shows.
+            outage = isinstance(exc, SiteRequestError)
+            logger.error(
+                "Re-login after session expiry failed: %s", error_text(exc), extra=term.FILE_ONLY if outage else None
+            )
+            if outage:
+                raise
+            if not isinstance(exc, RuntimeError):  # a RuntimeError is a rejected login
+                _log_traceback()
+            return False
 
     async def _acquire_client(self):
         """Hand out the single logged-in session that every worker shares.
@@ -2227,7 +2407,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         async with self._client_lock:
             if self._shared_client is None:
                 if self._pool_login_error is not None:
-                    raise RuntimeError(f"Login for the worker pool failed: {self._pool_login_error}")
+                    kind = SiteRequestError if isinstance(self._pool_login_error, SiteRequestError) else RuntimeError
+                    raise kind(f"Login for the worker pool failed: {self._pool_login_error}")
                 try:
                     self._shared_client = await self._login_for_pool()
                 except RuntimeError as exc:
@@ -2315,11 +2496,12 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                     "Worker %d unexpected error on %s: %s",
                     worker_id,
                     info.get("url", "?"),
-                    exc,
+                    error_text(exc),
                 )
+                _log_traceback_of_a_bug(exc)
                 result = self._error_result(
                     info,
-                    f"unexpected error: {exc}",
+                    f"unexpected error: {error_text(exc)}",
                 )
 
             self._record_worker_result(
@@ -2328,21 +2510,18 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 results,
             )
 
-            # Keep completed_links, progress, and the checkpoint snapshot
-            # consistent under the lock. This prevents a crash window where
-            # completed_links is ahead of the saved series_data.
-            snapshot = None
+            # After the result itself: a periodic checkpoint relies on that order.
             with self._lock:
                 link = info.get("link", "")
                 if link:
                     self.completed_links.add(link)
+                    if result.get("_error"):
+                        self._errored_links.add(link)
                 if info.get("url"):
                     self.attempted_urls.add(info["url"])
 
                 progress["done"] += 1
                 done = progress["done"]
-                if done % CHECKPOINT_EVERY == 0 and self.checkpointing:
-                    snapshot = self._checkpoint_snapshot(results)
 
             self._print_progress(
                 done,
@@ -2353,8 +2532,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 predicted_rate=predicted_rate,
             )
 
-            if snapshot is not None:
-                await self.asave_periodic_checkpoint(*snapshot)
+            if done % CHECKPOINT_EVERY == 0 and self.checkpointing:
+                await self.asave_periodic_checkpoint(results)
             if self._check_interrupt_flag():
                 # Stop consuming more work; remaining tasks finish current item.
                 break
@@ -2372,7 +2551,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                         "reason": reason,
                     }
                 )
-                # Still append to results so checkpoint data is complete
+                # Kept among the results; a checkpoint leaves it out.
                 results.append(result)
             else:
                 if result["total_episodes"] == 0:
@@ -2616,8 +2795,12 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             # to sign in for this second look must not take them down with it.
             # Raising here used to abort the whole run before the save, over
             # a check that only ever confirms what the first pass found.
-            logger.warning("Could not log in to re-check empty series: %s", exc)
-            print(term.warn(f"  ⚠ Could not log in to re-check them ({exc}); they keep the result of the first pass."))
+            logger.warning("Could not log in to re-check empty series: %s", error_text(exc))
+            print(
+                term.warn(
+                    f"  ⚠ Could not log in to re-check them ({error_text(exc)}); they keep the first pass's result."
+                )
+            )
             return list(empty)
         try:
             retried: list[dict] = []
@@ -2634,8 +2817,9 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                     logger.warning(
                         "Re-scrape of %s failed: %s",
                         info.get("url", "?"),
-                        exc,
+                        error_text(exc),
                     )
+                    _log_traceback_of_a_bug(exc)
                     retried.append(s)
                     continue
                 if result.get("_error") or result.get("total_episodes", 0) == 0:
@@ -2939,7 +3123,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 ),
             )
             resp = await client.get(_login_url(site_url))
-            ok = resp.status_code < 500 and _looks_like_login_page(resp.text)
+            ok = not _is_outage_status(resp.status_code) and _looks_like_login_page(resp.text)
             return {
                 "site_url": site_url,
                 "ok": ok,
@@ -2951,7 +3135,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 "site_url": site_url,
                 "ok": False,
                 "status_code": None,
-                "reason": str(exc),
+                "reason": error_text(exc),
             }
         finally:
             if client and not client.is_closed:
@@ -2995,8 +3179,9 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             logger.error(
                 "Error fetching catalogue info from %s: %s",
                 site_url,
-                exc,
+                error_text(exc),
             )
+            _log_traceback_of_a_bug(exc)
             return None, set()
         finally:
             self.site_url = previous_site_url
@@ -3034,11 +3219,11 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
 
         self.checkpointing = bool(checkpoint) and not single_url
         if self.checkpointing and not resume_only:
-            # A fresh run starts a fresh journal. main.py only starts one once
-            # any earlier checkpoint is resumed or discarded, so whatever is
-            # left here belongs to nothing the user can still resume.
-            with self._lock:
-                self._discard_journal_locked()
+            # A fresh run starts without a checkpoint or journal. main.py asks
+            # about every earlier one that holds a finished series or cannot be
+            # read, so what is left here holds nothing to resume, and must not
+            # mix with this run's.
+            self.clear_checkpoint()
 
         # Clear any stale pause file from a previous run
         self._clear_pause_file()
@@ -3077,14 +3262,17 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
 
     def _run_and_save(self, single_url, url_list, new_only, resume_only, retry_failed):
         """The body of run(), with its pause and failure paths; see run()."""
-        try:
-            if resume_only:
-                if self.load_checkpoint():
-                    count = len(self.completed_links)
-                    print(f"\u2192 Resuming from checkpoint ({count} series already done)")
-                else:
-                    print("\u26a0 No checkpoint found. Starting fresh...")
+        if resume_only:
+            if self.load_checkpoint():
+                count = len(self.completed_links)
+                print(f"\u2192 Resuming from checkpoint ({count} series already done)")
+            elif self._checkpoint_unreadable:
+                # Going on would replace the results the user asked to resume.
+                raise CheckpointUnreadableError(self.checkpoint_file)
+            else:
+                print("\u26a0 No checkpoint found. Starting fresh...")
 
+        try:
             asyncio.run(
                 self._async_run(
                     single_url=single_url,
@@ -3101,31 +3289,40 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             if empty:
                 still_empty = asyncio.run(self._rescrape_empty_series(empty))
                 if still_empty:
-                    print(term.danger(f"\n✗ {len(still_empty)} series still have 0 episodes after re-scraping:"))
+                    print(term.danger(f"\n✗ {len(still_empty)} series still count as having 0 episodes:"))
                     for s in still_empty:
                         print(term.err(f"  • {s['title']} → {s['url']}"))
 
-            self.save_checkpoint(include_data=True)
+            self.save_checkpoint()
             self.reconcile_failed_series()
 
         except ScrapingPausedError:
             self.paused = True
             self._clear_pause_file()
-            self.save_checkpoint(include_data=True)
+            self.save_checkpoint()
             if self.failed_links:
                 self.save_failed_series()
         except (KeyboardInterrupt, SystemExit):
-            self.save_checkpoint(include_data=True)
+            self.save_checkpoint()
             if self.failed_links:
                 self.save_failed_series()
             raise
+        except (SiteRequestError, httpx.HTTPError) as exc:
+            # The site is down or the line is: one line says it all, and
+            # main.py prints that line. The traceback is for real bugs, below.
+            self.save_checkpoint()
+            if self.failed_links:
+                self.save_failed_series()
+            if isinstance(exc, SiteRequestError):
+                raise
+            raise SiteRequestError(error_text(exc)) from exc
         except Exception:  # pylint: disable=broad-exception-caught
             # An unexpected failure is exactly when the partial work matters
             # most: without this the run's scraped series and failed list were
             # both discarded and the next run started over from the last
             # checkpoint interval. Persist, then re-raise unchanged.
-            logger.exception("Unexpected error during scrape — saving partial progress")
-            self.save_checkpoint(include_data=True)
+            logger.exception("Unexpected error during scrape — saving partial progress", extra=term.FILE_ONLY)
+            self.save_checkpoint()
             if self.failed_links:
                 self.save_failed_series()
             raise
@@ -3187,9 +3384,9 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             result["title"] = title
             result["season_count"] = season_count
         except httpx.HTTPError as exc:
-            result["error"] = f"http_error_{exc}"
+            result["error"] = f"http_error_{error_text(exc)}"
         except Exception as exc:  # pylint: disable=broad-exception-caught
-            result["error"] = f"exception_{exc}"
+            result["error"] = f"exception_{error_text(exc)}"
         return result
 
     async def check_series_pages(self, urls: list[str]) -> dict[str, dict]:
@@ -3329,7 +3526,9 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                     try:
                         result = await self._scrape_one_series(client, info, reuse_series_page=False)
                     except Exception as exc:  # pylint: disable=broad-exception-caught
-                        result = self._error_result(info, f"unexpected error: {exc}")
+                        logger.error("Second read of %s failed: %s", url, error_text(exc), extra=term.FILE_ONLY)
+                        _log_traceback_of_a_bug(exc)
+                        result = self._error_result(info, f"unexpected error: {error_text(exc)}")
                 tick()
                 return url, result
 
