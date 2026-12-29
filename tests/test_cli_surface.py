@@ -35,7 +35,9 @@ def data_dir(tmp_path, monkeypatch):
 def _write_checkpoint(directory, mode: str) -> str:
     path = os.path.join(str(directory), ".scrape_checkpoint.json")
     with open(path, "w", encoding="utf-8") as fh:
-        json.dump({"completed_links": ["/serie/a"], "mode": mode, "series_data": [{"link": "/serie/a"}]}, fh)
+        json.dump(
+            {"completed_links": ["/serie/a"], "mode": mode, "series_data": [{"link": "/serie/a", "seasons": []}]}, fh
+        )
     return path
 
 

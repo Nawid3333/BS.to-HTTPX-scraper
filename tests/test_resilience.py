@@ -1977,7 +1977,13 @@ class TestAPoolThatCannotLogInStopsTheRun(QuietCase):
 
     def test_work_from_before_the_failure_is_kept(self):
         scraper = self._scraper()
-        resumed = {"title": "Done earlier", "link": "/done", "url": series_url("done"), "total_episodes": 3}
+        resumed = {
+            "title": "Done earlier",
+            "link": "/done",
+            "url": series_url("done"),
+            "seasons": [],
+            "total_episodes": 3,
+        }
         scraper.series_data = [resumed]
         with contextlib.suppress(RuntimeError):
             asyncio.run(scraper._scrape_list(_series_infos(5), num_workers=4))
@@ -1987,7 +1993,7 @@ class TestAPoolThatCannotLogInStopsTheRun(QuietCase):
     def test_run_raises_and_keeps_the_checkpoint_for_a_resume(self):
         scraper = self._scraper()
         scraper.series_data = [
-            {"title": "Done earlier", "link": "/done", "url": series_url("done"), "total_episodes": 3}
+            {"title": "Done earlier", "link": "/done", "url": series_url("done"), "seasons": [], "total_episodes": 3}
         ]
         scraper.completed_links = {"/done"}
 

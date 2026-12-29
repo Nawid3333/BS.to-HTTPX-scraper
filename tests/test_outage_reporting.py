@@ -216,7 +216,7 @@ class TestOutageIsNotABug:
 
     def test_a_failed_index_save_keeps_the_scrape_for_a_resume(self, scraper, capsys):
         """The checkpoint is then the only copy of what the run read."""
-        entry = {"title": "Alpha", "link": LINK, "url": f"https://site.test{LINK}", "total_episodes": 1}
+        entry = {"title": "Alpha", "link": LINK, "url": f"https://site.test{LINK}", "seasons": [], "total_episodes": 1}
 
         async def scraped(**_kwargs):
             scraper.completed_links = {LINK}
@@ -288,7 +288,7 @@ class TestOutageIsNotABug:
     def test_the_menu_says_when_there_is_something_to_resume(self, scraper, capsys):
         async def fail_midway(**_kwargs):
             scraper.completed_links = {LINK}
-            scraper.series_data = [{"title": "Alpha", "link": LINK, "total_episodes": 1}]
+            scraper.series_data = [{"title": "Alpha", "link": LINK, "seasons": [], "total_episodes": 1}]
             raise httpx.ConnectTimeout("")
 
         scraper._async_run = fail_midway
@@ -299,7 +299,7 @@ class TestOutageIsNotABug:
 
     def test_the_menu_promises_no_resume_when_the_checkpoint_could_not_be_saved(self, scraper, capsys):
         scraper.completed_links = {LINK}
-        scraper.series_data = [{"link": LINK}]
+        scraper.series_data = [{"link": LINK, "seasons": []}]
         _fail_with(scraper, httpx.ConnectTimeout(""))
         with mock.patch.object(sc, "atomic_write_json", side_effect=OSError("disk full")) as write:
             _run_from_menu(scraper)
@@ -366,7 +366,7 @@ class TestOutageIsNotABug:
 
         async def fail_after_a_periodic_save(**_kwargs):
             scraper.completed_links = {LINK}
-            scraper.series_data = [{"link": LINK}]
+            scraper.series_data = [{"link": LINK, "seasons": []}]
             scraper._checkpoint_mode = "new_only"
             scraper._write_periodic_checkpoint(scraper.series_data)
             write.side_effect = OSError("disk full")
@@ -414,7 +414,7 @@ class TestPauseMessage:
 
     def test_a_pause_with_results_can_be_resumed(self, scraper, capsys):
         scraper.completed_links = {LINK}
-        scraper.series_data = [{"title": "Alpha", "link": LINK, "total_episodes": 1}]
+        scraper.series_data = [{"title": "Alpha", "link": LINK, "seasons": [], "total_episodes": 1}]
         scraper._checkpoint_mode = "new_only"
         _fail_with(scraper, sc.ScrapingPausedError("paused"))
         _run_from_menu(scraper)
@@ -427,7 +427,7 @@ class TestPauseMessage:
 
     def test_a_pause_whose_checkpoint_could_not_be_saved_says_so(self, scraper, capsys):
         scraper.completed_links = {LINK}
-        scraper.series_data = [{"link": LINK}]
+        scraper.series_data = [{"link": LINK, "seasons": []}]
         _fail_with(scraper, sc.ScrapingPausedError("paused"))
         with mock.patch.object(sc, "atomic_write_json", side_effect=OSError("disk full")) as write:
             _run_from_menu(scraper)
@@ -440,7 +440,9 @@ class TestPauseMessage:
     def test_an_old_checkpoint_that_could_not_be_deleted_is_no_failed_save(self, scraper, capsys, error):
         """The run stopped before its first result, so it had nothing to save."""
         with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
-            json.dump({"completed_links": [LINK], "mode": "new_only", "series_data": [{"link": LINK}]}, fh)
+            json.dump(
+                {"completed_links": [LINK], "mode": "new_only", "series_data": [{"link": LINK, "seasons": []}]}, fh
+            )
         _fail_with(scraper, error)
         with mock.patch.object(sc.os, "remove", side_effect=PermissionError("locked")):
             _run_from_menu(scraper)
@@ -450,7 +452,9 @@ class TestPauseMessage:
 
     def test_a_resumed_run_whose_save_fails_points_to_the_checkpoint_it_came_from(self, scraper, capsys):
         with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
-            json.dump({"completed_links": [LINK], "mode": "new_only", "series_data": [{"link": LINK}]}, fh)
+            json.dump(
+                {"completed_links": [LINK], "mode": "new_only", "series_data": [{"link": LINK, "seasons": []}]}, fh
+            )
         _fail_with(scraper, sc.ScrapingPausedError("paused"))
         with mock.patch.object(sc, "atomic_write_json", side_effect=OSError("disk full")):
             _run_from_menu(scraper, resume_only=True)

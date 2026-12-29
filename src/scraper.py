@@ -536,9 +536,18 @@ def _merge_checkpoint_results(saved: list, journaled: list, completed: set) -> l
     return merged
 
 
+def _holds_result(entry) -> bool:
+    """True for a scraped series: not an error entry, nor a bare catalogue listing.
+
+    Versions up to 2.2.4 could add such listings (title, link, url) to a run's
+    results, so an old checkpoint may still hold one.
+    """
+    return isinstance(entry, dict) and not entry.get("_error") and isinstance(entry.get("seasons"), list)
+
+
 def _result_links(results: list) -> set:
-    """The links that have a result among `results`; an error entry is none."""
-    return {s.get("link") for s in results if isinstance(s, dict) and not s.get("_error")}
+    """The links that have a result among `results`."""
+    return {s.get("link") for s in results if _holds_result(s)}
 
 
 def _read_checkpoint(checkpoint_file: str) -> tuple[set, list, str | None, bool]:
@@ -557,9 +566,7 @@ def _read_checkpoint(checkpoint_file: str) -> tuple[set, list, str | None, bool]
         data = json.load(f)
     is_dict = isinstance(data, dict)
     completed = set((data.get("completed_links") if is_dict else data) or [])
-    saved = [
-        s for s in (data.get("series_data") if is_dict else None) or [] if isinstance(s, dict) and not s.get("_error")
-    ]
+    saved = [s for s in (data.get("series_data") if is_dict else None) or [] if _holds_result(s)]
     journaled = []
     if not completed <= _result_links(saved):
         # Only then can the journal add something. A full save leaves none
