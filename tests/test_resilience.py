@@ -375,7 +375,9 @@ class TestSessionExpiryRecovers(QuietCase):
             raise RuntimeError("login refused")
 
         scraper._login_client = boom
-        self.assertFalse(asyncio.run(scraper._relogin_shared_client(object())))
+        with self.assertLogs(sc.logger, "ERROR") as logs:
+            self.assertFalse(asyncio.run(scraper._relogin_shared_client(object())))
+        self.assertTrue(all(sc.term.for_console(record) for record in logs.records), "a rejected login is shown")
 
     def test_the_relogin_really_calls_login_and_not_just_something_shaped_like_it(self):
         """Enforce the real _login_client signature, not a permissive stub.
