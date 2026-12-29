@@ -102,6 +102,7 @@ logger = logging.getLogger(__name__)
 _SERIE_URL_RE = re.compile(r"/serie/[^/]+")
 
 _MODE_LABELS = {
+    UNKNOWN_CHECKPOINT_MODE: "type not recorded",
     "all_series": "Scrape all series",
     "new_only": "Scrape new series only",
     "unwatched": "Scrape unwatched series",

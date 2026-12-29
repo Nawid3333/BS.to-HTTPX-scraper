@@ -1989,8 +1989,8 @@ def confirm_and_save_changes(new_data, description="data", index_manager=None, *
 
     Returns (saved: bool, changes: dict | None): saved is True when the
     changes were saved or there were none, False when they were declined,
-    could not be saved, or all wait on a second read that did not confirm
-    them; changes is the diff of the series the index already
+    the user kept the file on disk, or all wait on a second read that did not
+    confirm them; changes is the diff of the series the index already
     held, None when nothing was diffed.
     """
     # Through an IndexManager either way. Without one this read the file raw:
@@ -2108,25 +2108,22 @@ def confirm_and_save_changes(new_data, description="data", index_manager=None, *
         return False, None
 
     previous = index_manager.series_index
-    try:
-        series_list = [_order_series_entry(series) for series in merged.values()]
-        index_manager.series_index = _key_series(series_list)
-        if not index_manager.save_index():
-            # The file on disk was not what this session loaded and the user
-            # kept it: the manager goes back to what it held.
-            index_manager.series_index = previous
-            return False, None
-        print(f"\u2713 Saved {len(series_list)} series to index")
-        logger.info(
-            "Saved %d series to %s",
-            len(series_list),
-            index_manager.index_file,
-        )
-        return True, changes
-    except Exception as exc:  # pylint: disable=broad-exception-caught
-        print(f"\u2717 Failed to save: {exc}")
-        logger.error("Failed to save index: %s", exc)
+    series_list = [_order_series_entry(series) for series in merged.values()]
+    index_manager.series_index = _key_series(series_list)
+    # A write that fails raises through to main.py, which then keeps the
+    # checkpoint: it is the only copy left of what this run read.
+    if not index_manager.save_index():
+        # The file on disk was not what this session loaded and the user
+        # kept it: the manager goes back to what it held.
+        index_manager.series_index = previous
         return False, None
+    print(f"\u2713 Saved {len(series_list)} series to index")
+    logger.info(
+        "Saved %d series to %s",
+        len(series_list),
+        index_manager.index_file,
+    )
+    return True, changes
 
 
 class IndexManager:

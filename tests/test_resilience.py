@@ -1657,6 +1657,20 @@ class TestASaveNeverOverwritesAnotherWritersChanges(_IndexLoadCase):
         with mock.patch("builtins.input", side_effect=[]):
             self.assertTrue(self.session.save_index())
 
+    def test_a_save_that_cannot_be_written_is_not_taken_for_a_declined_one(self):
+        """As a plain False it made main.py delete the checkpoint, the only copy left."""
+        watched = self._series("Alpha")
+        for episode in watched["seasons"][0]["episodes"]:
+            episode["watched"] = not episode["watched"]
+        with (
+            mock.patch.object(im, "_prompt_watch_status_changes", return_value=dict.fromkeys(_GATES, True)),
+            mock.patch("builtins.input", side_effect=["y", "y"]),
+            mock.patch.object(im, "_atomic_write_json", side_effect=OSError("disk full")) as write,
+            self.assertRaises(OSError),
+        ):
+            im.confirm_and_save_changes([watched], "test", index_manager=self.session)
+        write.assert_called_once()
+
     def test_a_declined_save_at_the_end_of_a_scrape_leaves_the_manager_as_it_was(self):
         before = dict(self.session.series_index)
         with (

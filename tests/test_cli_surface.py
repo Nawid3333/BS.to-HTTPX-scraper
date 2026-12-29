@@ -78,8 +78,9 @@ class TestCheckpointPrompt:
 
     def test_a_checkpoint_that_names_no_run_type_can_be_resumed(self, data_dir):
         path = _write_checkpoint(data_dir, None)
-        with captured_output(), scripted_input("y", default="n"):
+        with captured_output() as out, scripted_input("y", default="n"):
             assert main._check_checkpoint("all") == {"ok": True, "resume": True}
+        assert "type not recorded" in out.getvalue()
         assert os.path.exists(path)
 
     @pytest.mark.parametrize(("answer", "ok"), [("n", False), ("y", True)])

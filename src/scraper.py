@@ -1406,13 +1406,15 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         with self._lock:
             if not self.checkpointing:
                 return
-            try:
-                if os.path.exists(self.checkpoint_file):
-                    os.remove(self.checkpoint_file)
-            except OSError:
-                pass
             self._checkpoint_on_disk = False
             self._checkpoint_saved = False
+            try:
+                os.remove(self.checkpoint_file)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                # Locked, say: it is still there, and the menu offers it again.
+                self._checkpoint_on_disk = True
             self._discard_journal_locked()
 
     # -- Failed series management ------------------------------------

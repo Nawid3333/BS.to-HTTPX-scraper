@@ -93,6 +93,17 @@ class TestCheckpoint:
         assert not os.path.exists(scraper.checkpoint_file)
         scraper.clear_checkpoint()  # must not raise on an already-absent file
 
+    def test_a_checkpoint_that_cannot_be_removed_still_counts_as_there(self, scraper):
+        """A pause then said there was nothing to resume, and the menu offered it."""
+        scraper.completed_links = {"/serie/a"}
+        scraper.series_data = [{"link": "/serie/a"}]
+        scraper.save_checkpoint()
+        with mock.patch.object(sc.os, "remove", side_effect=PermissionError("locked")):
+            scraper.clear_checkpoint()
+        assert scraper.earlier_checkpoint and not scraper.resumable
+        scraper.clear_checkpoint()
+        assert not scraper.earlier_checkpoint
+
     def test_the_mode_can_be_read_without_building_a_scraper(self, scraper, tmp_path):
         """main.py asks this before deciding whether to offer a resume."""
         assert Scraper.get_checkpoint_mode(str(tmp_path)) is None

@@ -52,16 +52,17 @@ def _fail_with(scraper, exc):
     scraper._async_run = fail
 
 
-def _run_from_menu(scraper, **run_kwargs):
+def _run_from_menu(scraper, save=None, **run_kwargs):
     """What a menu option does, with `scraper` standing in for the one it builds.
 
     The save is cut off: a run with results would go on to the real index.
+    `save` takes its place.
     """
     with (
         mock.patch.object(main, "BsToScraper", return_value=scraper),
         mock.patch.object(main, "ACTIVE_SITE_URL", "https://site.test"),
         mock.patch.object(main, "IndexManager"),
-        mock.patch.object(main, "confirm_and_save_changes", return_value=(False, None)),
+        mock.patch.object(main, "confirm_and_save_changes", save or mock.Mock(return_value=(False, None))),
     ):
         return main._run_scrape_and_save(run_kwargs=run_kwargs, description="d", success_msg="s", no_data_msg="n")
 
@@ -193,6 +194,32 @@ class TestOutageIsNotABug:
         assert "Unexpected error" not in out
         assert out.count("no answer in time") == 1
         assert "checkpoint" not in out, "nothing was scraped, so there is nothing to resume"
+
+    def test_a_failed_index_save_keeps_the_scrape_for_a_resume(self, scraper, capsys):
+        """The checkpoint is then the only copy of what the run read."""
+        entry = {"title": "Alpha", "link": LINK, "url": f"https://site.test{LINK}", "total_episodes": 1}
+
+        async def scraped(**_kwargs):
+            scraper.completed_links = {LINK}
+            scraper.series_data = [entry]
+
+        scraper._async_run = scraped
+        _run_from_menu(scraper, save=mock.Mock(side_effect=OSError(28, "No space left on device")))
+        out = capsys.readouterr().out
+        assert "A file could not be read or written" in out
+        assert "kept in the checkpoint" in out
+
+        async def nothing_left(**_kwargs):
+            return None
+
+        resumed = Scraper()
+        for name in ("checkpoint_file", "failed_file", "ignore_file", "pause_file"):
+            setattr(resumed, name, getattr(scraper, name))
+        resumed._async_run = nothing_left
+        save = mock.Mock(return_value=(False, None))
+        _run_from_menu(resumed, save=save, resume_only=True)
+        assert save.call_args.args[0] == [entry]
+        assert not os.path.exists(scraper.checkpoint_file), "saving was declined, so it is done with"
 
     def test_a_disk_error_is_not_blamed_on_the_network(self, scraper, capsys, caplog):
         async def disk_full(**_kwargs):
