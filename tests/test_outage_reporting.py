@@ -146,6 +146,38 @@ class TestOutageIsNotABug:
         assert main._file_handler.filter(record)
         assert not main._console_handler.filter(record)
 
+    def test_the_real_login_path_adds_no_second_error_line(self, scraper, capsys, caplog):
+        """Nothing below the menu may show the outage as an error of its own."""
+
+        def no_answer(_request):
+            raise httpx.ConnectTimeout("")
+
+        real_client = httpx.AsyncClient
+
+        class Unanswered(real_client):
+            def __init__(self, *args, **kwargs):
+                kwargs.pop("http2", None)
+                kwargs["transport"] = httpx.MockTransport(no_answer)
+                super().__init__(*args, **kwargs)
+
+        async def pool(**_kwargs):
+            await scraper._scrape_list([{"title": "Alpha", "link": LINK, "url": f"https://site.test{LINK}"}])
+
+        async def no_wait(_seconds):
+            return None
+
+        scraper._async_run = pool
+        with (
+            mock.patch.object(httpx, "AsyncClient", Unanswered),
+            mock.patch.object(sc.asyncio, "sleep", no_wait),
+            caplog.at_level(logging.INFO),
+        ):
+            _run_from_menu(scraper)
+        assert capsys.readouterr().out.count("Network error occurred") == 1
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert errors, "the log file still gets them"
+        assert [r.getMessage() for r in errors if main._console_handler.filter(r)] == []
+
     def test_an_ordinary_error_still_reaches_the_console(self):
         record = logging.LogRecord("x", logging.ERROR, __file__, 1, "boom", None, None)
         assert main._console_handler.filter(record)
@@ -217,7 +249,7 @@ class TestPauseMessage:
 
     def test_a_resumed_run_whose_save_fails_points_to_the_checkpoint_it_came_from(self, scraper, capsys):
         with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
-            json.dump({"completed_links": [LINK], "mode": "new_only", "series_data": []}, fh)
+            json.dump({"completed_links": [LINK], "mode": "new_only", "series_data": [{"link": LINK}]}, fh)
         assert scraper.load_checkpoint()
         _fail_with(scraper, sc.ScrapingPausedError("paused"))
         with mock.patch.object(sc, "atomic_write_json", side_effect=OSError("disk full")):

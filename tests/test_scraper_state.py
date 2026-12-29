@@ -417,6 +417,31 @@ class TestAResumeRetriesWhatFailed:
         assert scraper.completed_links == {"/series/s0"}
         assert scraper.series_data == [{"link": "/series/s0"}]
 
+    def test_a_failure_an_older_version_saved_without_an_entry_is_given_back_too(self, scraper):
+        saved = {
+            "completed_links": ["/series/s0", "/series/s1"],
+            "mode": "all_series",
+            "series_data": [{"link": "/series/s0"}],
+        }
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump(saved, fh)
+        assert scraper.load_checkpoint() is True
+        assert scraper.completed_links == {"/series/s0"}
+
+    @pytest.mark.parametrize("results", [[], [{"link": "/series/s1", "_error": True}]])
+    def test_the_menu_offers_only_what_the_loader_accepts(self, scraper, tmp_path, results):
+        """An all-failed checkpoint of an older version was offered, then "not found"."""
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump({"completed_links": ["/series/s1"], "mode": "all_series", "series_data": results}, fh)
+        assert Scraper.get_checkpoint_mode(str(tmp_path)) is None
+        assert scraper.load_checkpoint() is False
+
+    def test_a_periodic_checkpoint_without_its_journal_is_taken_at_its_word(self, scraper, tmp_path):
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump({"completed_links": ["/series/s0"], "mode": "all_series"}, fh)
+        assert Scraper.get_checkpoint_mode(str(tmp_path)) == "all_series"
+        assert scraper.load_checkpoint() is True
+
     def test_a_failed_series_is_not_scraped_twice_within_one_run(self, scraper):
         _fake_pool(scraper, fail={"/series/s1"})
         asyncio.run(scraper._scrape_list(_items(3), num_workers=1))

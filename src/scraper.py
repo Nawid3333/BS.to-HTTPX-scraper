@@ -511,6 +511,32 @@ def _merge_checkpoint_results(saved: list, journaled: list, completed: set) -> l
     return merged
 
 
+def _read_checkpoint(checkpoint_file: str) -> tuple[set, list, str | None, bool]:
+    """What a resume starts from: (completed links, results, mode, whether the file held results).
+
+    The menu's offer and load_checkpoint both read it here, so a checkpoint is
+    offered only when it can be resumed.
+
+    Older versions listed failed series as completed, with an error entry in
+    place of a result or with none at all. A finished series always has its
+    result in a file that holds results, so there only those count as done and
+    the failed ones are scraped again. A file without results -- a periodic
+    save, or the bare list of the oldest versions -- is taken at its word.
+    """
+    with open(checkpoint_file, encoding="utf-8") as f:
+        data = json.load(f)
+    is_dict = isinstance(data, dict)
+    completed = set((data.get("completed_links") if is_dict else data) or [])
+    saved = [
+        s for s in (data.get("series_data") if is_dict else None) or [] if isinstance(s, dict) and not s.get("_error")
+    ]
+    journaled = [entry for entry in _read_journal(_journal_path(checkpoint_file)) if not entry.get("_error")]
+    results = _merge_checkpoint_results(saved, journaled, completed)
+    if is_dict and "series_data" in data:
+        completed &= {s.get("link") for s in results}
+    return completed, results, data.get("mode") if is_dict else None, bool(saved)
+
+
 # -- Constants -------------------------------------------------------
 # Dynamic URL helpers (use active site_url at runtime)
 
@@ -1111,12 +1137,11 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         )
         try:
             if os.path.exists(cp_file):
-                with open(cp_file, encoding="utf-8") as f:
-                    data = json.load(f)
+                completed, _results, mode, _results_in_file = _read_checkpoint(cp_file)
                 # Without a completed link there is nothing to resume, so the
                 # menu must not offer it; load_checkpoint says no to it too.
-                if isinstance(data, dict) and data.get("completed_links"):
-                    return data.get("mode")
+                if completed:
+                    return mode
         except Exception:  # pylint: disable=broad-exception-caught
             pass
         return None
@@ -1307,31 +1332,14 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             try:
                 if not os.path.exists(self.checkpoint_file):
                     return False
-                with open(self.checkpoint_file, encoding="utf-8") as f:
-                    data = json.load(f)
-                saved_data = None
-                if isinstance(data, dict):
-                    self.completed_links = set(data.get("completed_links", []))
-                    self._checkpoint_mode = data.get("mode")
-                    saved_data = data.get("series_data")
-                    if saved_data:
-                        self.series_data = saved_data
-                elif isinstance(data, list):
-                    self.completed_links = set(data)
-                self.series_data = _merge_checkpoint_results(
-                    self.series_data, _read_journal(self.checkpoint_journal), self.completed_links
+                self.completed_links, self.series_data, self._checkpoint_mode, results_in_file = _read_checkpoint(
+                    self.checkpoint_file
                 )
-                # Older versions saved failed series as completed, some with an
-                # error entry in place of a result: those are scraped again.
-                errored = {s.get("link") for s in self.series_data if isinstance(s, dict) and s.get("_error")}
-                if errored:
-                    self.series_data = [s for s in self.series_data if not (isinstance(s, dict) and s.get("_error"))]
-                    self.completed_links -= errored - {s.get("link") for s in self.series_data if isinstance(s, dict)}
                 # Results that came out of the checkpoint file itself exist
                 # nowhere else, and the next periodic save rewrites that file
                 # without them -- so they are journaled again first. Results
                 # read from the journal are already there.
-                self._journaled = 0 if saved_data else len(self.series_data)
+                self._journaled = 0 if results_in_file else len(self.series_data)
                 self._checkpoint_on_disk = bool(self.completed_links)
                 return self._checkpoint_on_disk
             except Exception as e:
