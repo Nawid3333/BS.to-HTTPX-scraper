@@ -104,6 +104,25 @@ class TestCheckpoint:
         scraper.clear_checkpoint()
         assert not scraper.earlier_checkpoint
 
+    @pytest.mark.parametrize("has_results", [True, False])
+    def test_a_checkpoint_that_cannot_be_removed_keeps_its_journal(self, scraper, has_results):
+        """Alone the periodic checkpoint names links without a single result."""
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump({"completed_links": ["/serie/a"], "mode": "all_series"}, fh)
+        if has_results:
+            sc._append_journal(scraper.checkpoint_journal, [{"link": "/serie/a"}])
+        remove = os.remove
+
+        def locked(path):
+            if path == scraper.checkpoint_file:
+                raise PermissionError("locked")
+            remove(path)
+
+        with mock.patch.object(sc.os, "remove", locked):
+            scraper.clear_checkpoint()
+        assert scraper.earlier_checkpoint is has_results
+        assert scraper.load_checkpoint() is has_results
+
     def test_the_mode_can_be_read_without_building_a_scraper(self, scraper, tmp_path):
         """main.py asks this before deciding whether to offer a resume."""
         assert Scraper.get_checkpoint_mode(str(tmp_path)) is None
@@ -553,6 +572,22 @@ class TestAResumeRetriesWhatFailed:
         scraper._write_periodic_checkpoint(*scraper._checkpoint_snapshot(results))
         assert _after_a_crash(scraper).series_data == results
 
+    def test_an_old_batch_does_not_replace_a_newer_checkpoint(self, scraper):
+        """Its thread was held up; a rejected batch had the results taken again meanwhile."""
+        results = [{"link": f"/series/s{n}"} for n in range(3)]
+        scraper.completed_links = {"/series/s0"}
+        oldest = scraper._checkpoint_snapshot(results[:1])
+        scraper.completed_links = {"/series/s0", "/series/s1"}
+        rejected = scraper._checkpoint_snapshot(results[:2])
+        scraper._write_periodic_checkpoint(*rejected)
+        scraper.completed_links = {entry["link"] for entry in results}
+        scraper._write_periodic_checkpoint(*scraper._checkpoint_snapshot(results))
+        scraper._write_periodic_checkpoint(*oldest)
+        after = _after_a_crash(scraper)
+        assert after.completed_links == scraper.completed_links
+        assert after.series_data == results
+        assert len(sc._read_journal(scraper.checkpoint_journal)) == 3
+
     def test_a_failed_append_does_not_cost_the_checkpoint_the_run_came_from(self, scraper):
         """The next periodic save replaced that file, and its results were nowhere."""
         scraper.completed_links = {"/series/s0"}
@@ -578,6 +613,7 @@ class TestAResumeRetriesWhatFailed:
         scraper.series_data = [{"link": "/series/s0"}, {"link": "/series/s1"}]
         scraper.save_checkpoint()
         scraper._write_periodic_checkpoint(["/series/s0"], [{"link": "/series/s0"}], 0)
+        scraper._write_periodic_checkpoint(["/series/s0"], [], 2)
         assert len(_after_a_crash(scraper).series_data) == 2
 
     def test_the_first_batch_after_a_resume_is_saved_at_once(self, scraper):

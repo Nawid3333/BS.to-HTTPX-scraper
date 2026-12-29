@@ -305,8 +305,10 @@ class TestOutageIsNotABug:
                 kwargs["transport"] = httpx.MockTransport(no_answer)
                 super().__init__(*args, **kwargs)
 
+        items = [{"title": f"S{n}", "link": f"{LINK}{n}", "url": f"https://site.test{LINK}{n}"} for n in range(2)]
+
         async def pool(**_kwargs):
-            await scraper._scrape_list([{"title": "Alpha", "link": LINK, "url": f"https://site.test{LINK}"}])
+            await scraper._scrape_list(items, num_workers=2)
 
         async def no_wait(_seconds):
             return None
@@ -322,6 +324,12 @@ class TestOutageIsNotABug:
         errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
         assert errors, "the log file still gets them"
         assert [r.getMessage() for r in errors if main._console_handler.filter(r)] == []
+
+        async def next_worker():
+            await scraper._acquire_client()
+
+        with pytest.raises(SiteRequestError, match="no answer in time"):
+            asyncio.run(next_worker())
 
     def test_an_ordinary_error_still_reaches_the_console(self):
         record = logging.LogRecord("x", logging.ERROR, __file__, 1, "boom", None, None)
