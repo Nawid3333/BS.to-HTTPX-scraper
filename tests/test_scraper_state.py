@@ -520,6 +520,48 @@ class TestAResumeRetriesWhatFailed:
         scraper.save_checkpoint(include_data=True)
         assert _after_a_crash(scraper).completed_links == {"/series/s0"}
 
+    def test_a_link_without_a_result_stays_done_beside_new_results(self, scraper):
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump({"completed_links": ["/series/s0"], "mode": "all_series"}, fh)
+        assert scraper.load_checkpoint() is True
+        scraper.completed_links.add("/series/s1")
+        scraper.series_data.append({"link": "/series/s1"})
+        scraper._write_periodic_checkpoint(*scraper._checkpoint_snapshot(scraper.series_data))
+        assert _after_a_crash(scraper).completed_links == {"/series/s0", "/series/s1"}
+        scraper.save_checkpoint(include_data=True)
+        assert _after_a_crash(scraper).completed_links == {"/series/s0", "/series/s1"}
+
+    def test_a_periodic_checkpoint_that_lost_its_journal_names_nothing_as_done(self, scraper):
+        """It says which links have no result, so the others must have one."""
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump({"completed_links": ["/series/s0"], "without_results": [], "mode": "all_series"}, fh)
+        assert scraper.load_checkpoint() is False
+
+    def test_the_first_batch_after_a_resume_is_saved_at_once(self, scraper):
+        scraper.completed_links = {"/series/s0"}
+        scraper._write_periodic_checkpoint(*scraper._checkpoint_snapshot([{"link": "/series/s0"}]))
+        resumed = _after_a_crash(scraper)
+        resumed.completed_links.add("/series/s1")
+        resumed.series_data.append({"link": "/series/s1"})
+        resumed._write_periodic_checkpoint(*resumed._checkpoint_snapshot(resumed.series_data))
+        assert _after_a_crash(resumed).completed_links == {"/series/s0", "/series/s1"}
+
+    def test_a_save_without_results_leaves_a_failed_series_out(self, scraper):
+        scraper.completed_links = {"/series/s0", "/series/s1"}
+        scraper._errored_links = {"/series/s1"}
+        scraper.save_checkpoint()
+        with open(scraper.checkpoint_file, encoding="utf-8") as fh:
+            assert json.load(fh)["completed_links"] == ["/series/s0"]
+
+    def test_a_save_that_fails_after_a_good_one_leaves_the_earlier_checkpoint(self, scraper):
+        scraper.completed_links = {"/series/s0"}
+        scraper.series_data = [{"link": "/series/s0"}]
+        scraper.save_checkpoint(include_data=True)
+        assert scraper.resumable and not scraper.earlier_checkpoint
+        with mock.patch.object(sc, "atomic_write_json", side_effect=OSError("disk full")):
+            scraper.save_checkpoint(include_data=True)
+        assert scraper.earlier_checkpoint and not scraper.resumable
+
     def test_a_failed_series_is_not_scraped_twice_within_one_run(self, scraper):
         _fake_pool(scraper, fail={"/series/s1"})
         asyncio.run(scraper._scrape_list(_items(3), num_workers=1))

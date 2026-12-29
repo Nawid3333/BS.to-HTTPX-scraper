@@ -174,6 +174,17 @@ class TestOutageIsNotABug:
         assert not main._console_handler.filter(record), "the console gets one line"
         assert [r for r in caplog.records if "unexpected error" in r.getMessage() and main._console_handler.filter(r)]
 
+    def test_an_outage_in_one_series_logs_no_traceback(self, scraper, caplog):
+        async def unanswered(_client, _info):
+            raise sc.SiteRequestError("no answer in time (ConnectTimeout)")
+
+        scraper._scrape_one_series = unanswered
+        scraper._acquire_client = lambda: asyncio.sleep(0, result=object())
+        scraper._release_client = lambda: asyncio.sleep(0)
+        asyncio.run(scraper._scrape_list([{"title": "Alpha", "link": LINK, "url": f"https://site.test{LINK}"}]))
+        assert [r for r in caplog.records if "no answer in time" in r.getMessage()]
+        assert not [r for r in caplog.records if r.exc_info]
+
     def test_the_menu_reports_a_network_error(self, scraper, capsys):
         _fail_with(scraper, httpx.ConnectTimeout(""))
         assert _run_from_menu(scraper) is None
