@@ -423,6 +423,11 @@ def _retry_after_seconds(resp) -> float | None:
 # BsToScraper._write_periodic_checkpoint for why.
 
 
+def _is_outage_status(status_code: int) -> bool:
+    """True for an answer that says the site is unwell, not that a login was refused."""
+    return status_code >= 500 or status_code in _RETRY_STATUS
+
+
 def error_text(exc: BaseException) -> str:
     """What went wrong, for a message or a failed-list reason; never empty.
 
@@ -518,10 +523,10 @@ def _read_checkpoint(checkpoint_file: str) -> tuple[set, list, str | None, bool]
     offered only when it can be resumed.
 
     Older versions listed failed series as completed, with an error entry in
-    place of a result or with none at all. A finished series always has its
-    result in a file that holds results, so there only those count as done and
-    the failed ones are scraped again. A file without results -- a periodic
-    save, or the bare list of the oldest versions -- is taken at its word.
+    place of a result. In such a file only a series with a result counts as
+    done, and the failed ones are scraped again. Files marked "finished_only"
+    list no failures, and those without results -- a periodic save, or the bare
+    list of the oldest versions -- cannot tell: both are taken at their word.
     """
     with open(checkpoint_file, encoding="utf-8") as f:
         data = json.load(f)
@@ -532,7 +537,7 @@ def _read_checkpoint(checkpoint_file: str) -> tuple[set, list, str | None, bool]
     ]
     journaled = [entry for entry in _read_journal(_journal_path(checkpoint_file)) if not entry.get("_error")]
     results = _merge_checkpoint_results(saved, journaled, completed)
-    if is_dict and "series_data" in data:
+    if is_dict and "series_data" in data and not data.get("finished_only"):
         completed &= {s.get("link") for s in results}
     return completed, results, data.get("mode") if is_dict else None, bool(saved)
 
@@ -1226,6 +1231,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 return
             payload = {
                 "completed_links": list(finished),
+                "finished_only": True,
                 "mode": self._checkpoint_mode,
                 "timestamp": time.time(),
             }
@@ -1312,6 +1318,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 return
             payload = {
                 "completed_links": links,
+                "finished_only": True,
                 "mode": self._checkpoint_mode,
                 "timestamp": time.time(),
             }
@@ -1760,6 +1767,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             resp = await client.get(login_url)
         except httpx.HTTPError as exc:
             raise SiteRequestError(f"Login page fetch failed: {error_text(exc)}") from exc
+        if _is_outage_status(resp.status_code):
+            raise SiteRequestError(f"Login page returned status {resp.status_code}")
         doc = make_doc(resp.text)
         token_input = _first(doc, ".//input[@name='security_token']") if doc is not None else None
         token = token_input.get("value", "") if token_input is not None else ""
@@ -1767,7 +1776,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             logger.warning("CSRF security_token not found on login page")
 
         try:
-            await client.post(
+            login_resp = await client.post(
                 login_url,
                 data={
                     "login[user]": USERNAME,
@@ -1778,6 +1787,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             )
         except httpx.HTTPError as exc:
             raise SiteRequestError(f"Login submission failed: {error_text(exc)}") from exc
+        if _is_outage_status(login_resp.status_code):
+            raise SiteRequestError(f"Login submission returned status {login_resp.status_code}")
 
         # Verify on a non-login page instead of trusting the login response.
         if not verify:
@@ -3127,11 +3138,11 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
 
         self.checkpointing = bool(checkpoint) and not single_url
         if self.checkpointing and not resume_only:
-            # A fresh run starts a fresh journal. main.py only starts one once
-            # any earlier checkpoint is resumed or discarded, so whatever is
-            # left here belongs to nothing the user can still resume.
-            with self._lock:
-                self._discard_journal_locked()
+            # A fresh run starts without a checkpoint or journal. main.py only
+            # starts one once any earlier checkpoint is resumed or discarded, so
+            # whatever is left here -- one it did not offer, say -- is nothing
+            # the user can still resume, and must not mix with this run's.
+            self.clear_checkpoint()
 
         # Clear any stale pause file from a previous run
         self._clear_pause_file()

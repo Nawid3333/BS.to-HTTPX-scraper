@@ -502,7 +502,9 @@ class RefreshThatNeverStartedTests(_FlowTest):
         ):
             out = self.run_capturing(genre_stats.scrape_genres, "https://example.test")
         self.assertIn("Genre scrape failed: no answer in time (ConnectTimeout)", out)
-        self.assertEqual([record.exc_info for record in logs.records], [None])
+        (record,) = logs.records
+        self.assertIsNone(record.exc_info)
+        self.assertFalse(genre_stats.term.for_console(record), "it was just printed")
 
     def test_a_refresh_keeps_each_old_label_until_a_page_replaces_it(self):
         self._seed()

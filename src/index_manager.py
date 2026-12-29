@@ -245,8 +245,8 @@ def _is_scrape_result(entry):
     already scraped, and wherever the results were keyed by title the stub
     came last and won: a six-episode series was offered as a replacement with
     no episodes, and the save would have added it to the index with none.
-    "_error" placeholders are not results either; they stand in for a series
-    that failed so a checkpoint stays complete.
+    "_error" placeholders are not results either; they mark a series that
+    failed, and a checkpoint leaves them out.
     """
     return isinstance(entry, dict) and not entry.get("_error") and isinstance(entry.get("seasons"), list)
 

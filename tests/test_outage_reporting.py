@@ -39,6 +39,12 @@ def scraper(tmp_path):
     return instance
 
 
+@pytest.fixture(autouse=True)
+def _keep_out_of_the_real_log():
+    with mock.patch.object(main._file_handler, "emit"):
+        yield
+
+
 def _fail_with(scraper, exc):
     async def fail(**_kwargs):
         raise exc
@@ -46,13 +52,18 @@ def _fail_with(scraper, exc):
     scraper._async_run = fail
 
 
-def _run_from_menu(scraper):
-    """What a menu option does, with `scraper` standing in for the one it builds."""
+def _run_from_menu(scraper, **run_kwargs):
+    """What a menu option does, with `scraper` standing in for the one it builds.
+
+    The save is cut off: a run with results would go on to the real index.
+    """
     with (
         mock.patch.object(main, "BsToScraper", return_value=scraper),
         mock.patch.object(main, "ACTIVE_SITE_URL", "https://site.test"),
+        mock.patch.object(main, "IndexManager"),
+        mock.patch.object(main, "confirm_and_save_changes", return_value=(False, None)),
     ):
-        return main._run_scrape_and_save(run_kwargs={}, description="d", success_msg="s", no_data_msg="n")
+        return main._run_scrape_and_save(run_kwargs=run_kwargs, description="d", success_msg="s", no_data_msg="n")
 
 
 class TestErrorText:
@@ -85,6 +96,35 @@ class TestLoginThatGetsNoAnswer:
                 await scraper._login_client(client)
 
         with pytest.raises(SiteRequestError, match=r"Login page fetch failed: no answer in time \(ConnectTimeout\)"):
+            asyncio.run(login())
+
+    def test_a_check_of_the_login_that_gets_no_answer_says_so(self, scraper):
+        async def timeout(*_args, **_kwargs):
+            raise httpx.ReadTimeout("")
+
+        async def login():
+            transport = httpx.MockTransport(lambda _request: httpx.Response(200, text="<html></html>"))
+            async with httpx.AsyncClient(transport=transport) as client:
+                await scraper._login_client(client)
+
+        scraper._get = timeout  # what the check after the login goes through
+        with pytest.raises(SiteRequestError, match="no answer in time"):
+            asyncio.run(login())
+
+    @pytest.mark.parametrize("method", ["GET", "POST"])
+    @pytest.mark.parametrize("status", [429, 503])
+    def test_an_overloaded_site_is_not_a_rejected_login(self, scraper, method, status):
+        """The page fetched afterwards is a healthy one that shows no login."""
+
+        def answer(request):
+            return httpx.Response(status if request.method == method else 200, text="<html><body></body></html>")
+
+        async def login():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
+                await scraper._login_client(client)
+
+        step = {"GET": "page", "POST": "submission"}[method]
+        with pytest.raises(SiteRequestError, match=f"Login {step} returned status {status}"):
             asyncio.run(login())
 
 
@@ -187,6 +227,7 @@ class TestOutageIsNotABug:
 
         async def fail_after_a_periodic_save(**_kwargs):
             scraper.completed_links = {LINK}
+            scraper._checkpoint_mode = "new_only"
             scraper._write_periodic_checkpoint([LINK], [], 0)
             write.side_effect = OSError("disk full")
             raise httpx.ConnectTimeout("")
@@ -197,7 +238,7 @@ class TestOutageIsNotABug:
         out = capsys.readouterr().out
         assert "earlier checkpoint is there" in out
         assert "kept in the checkpoint" not in out
-        assert os.path.exists(scraper.checkpoint_file)
+        assert Scraper.get_checkpoint_mode(os.path.dirname(scraper.checkpoint_file)) == "new_only"
 
 
 class TestEmptyCheckpoint:
@@ -233,10 +274,16 @@ class TestPauseMessage:
 
     def test_a_pause_with_results_can_be_resumed(self, scraper, capsys):
         scraper.completed_links = {LINK}
+        scraper.series_data = [{"title": "Alpha", "link": LINK, "total_episodes": 1}]
+        scraper._checkpoint_mode = "new_only"
         _fail_with(scraper, sc.ScrapingPausedError("paused"))
         _run_from_menu(scraper)
         assert "checkpoint preserved for resume" in capsys.readouterr().out
-        assert os.path.exists(scraper.checkpoint_file)
+        assert Scraper.get_checkpoint_mode(os.path.dirname(scraper.checkpoint_file)) == "new_only"
+        resumed = Scraper()
+        resumed.checkpoint_file = scraper.checkpoint_file
+        assert resumed.load_checkpoint()
+        assert resumed.series_data == scraper.series_data
 
     def test_a_pause_whose_checkpoint_could_not_be_saved_says_so(self, scraper, capsys):
         scraper.completed_links = {LINK}
@@ -250,8 +297,7 @@ class TestPauseMessage:
     def test_a_resumed_run_whose_save_fails_points_to_the_checkpoint_it_came_from(self, scraper, capsys):
         with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
             json.dump({"completed_links": [LINK], "mode": "new_only", "series_data": [{"link": LINK}]}, fh)
-        assert scraper.load_checkpoint()
         _fail_with(scraper, sc.ScrapingPausedError("paused"))
         with mock.patch.object(sc, "atomic_write_json", side_effect=OSError("disk full")):
-            _run_from_menu(scraper)
-        assert "earlier checkpoint can still be resumed" in capsys.readouterr().out
+            _run_from_menu(scraper, resume_only=True)
+        assert "starts from an earlier one and repeats some work" in capsys.readouterr().out

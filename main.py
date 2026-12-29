@@ -53,6 +53,7 @@ from src.scraper import (
     BsToScraper,
     ScrapingPausedError,
     SiteRequestError,
+    error_text,
 )
 from src.slug import slug_keys
 from src.term import cinput as input
@@ -1193,7 +1194,9 @@ def _print_paused(scraper):
     elif scraper is not None and not scraper.checkpointing:
         print("\n⚠ Scraping was paused — this kind of run keeps no checkpoint; start it again to finish.")
     elif scraper is not None and scraper.earlier_checkpoint:
-        print("\n⚠ Scraping was paused — its last save failed; an earlier checkpoint can still be resumed.")
+        print(
+            "\n⚠ Scraping was paused — its last save failed. A resume starts from an earlier one and repeats some work."
+        )
     elif scraper is not None and scraper.finished_links:
         print("\n⚠ Scraping was paused — but its checkpoint could not be saved; see the error above.")
     else:
@@ -1307,15 +1310,15 @@ def _run_scrape_and_save(
             print("→ Use option 6 (Retry failed series) to rescrape these later.")
         return scraper
     except (OSError, SiteRequestError) as exc:
-        print(f"\n✗ Network error occurred: {exc}")
+        print(f"\n✗ Network error occurred: {error_text(exc)}")
         _print_resume_hint(scraper, "→ What was scraped so far is kept in the checkpoint; run it again to resume.")
-        logger.error("Network error in %s: %s", description, exc, extra=term.FILE_ONLY)
+        logger.error("Network error in %s: %s", description, error_text(exc), extra=term.FILE_ONLY)
     except Exception as exc:  # pylint: disable=broad-exception-caught
-        print(f"\n✗ Unexpected error: {exc}")
+        print(f"\n✗ Unexpected error: {error_text(exc)}")
         logger.error(
             "Unexpected error in %s: %s",
             description,
-            exc,
+            error_text(exc),
         )
     return None
 
