@@ -100,8 +100,9 @@ class TestCheckpointPrompt:
             raise OSError("locked")
 
         monkeypatch.setattr(main.os, "remove", refuse)
-        with captured_output(), scripted_input("n", "y", default="n"):
+        with captured_output() as out, scripted_input("n", "y", default="n"):
             assert main._check_checkpoint("all")["ok"] is True
+        assert "could not be deleted" in out.getvalue()
 
 
 class TestCredentialValidation:

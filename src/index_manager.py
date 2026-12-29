@@ -2342,7 +2342,7 @@ class IndexManager:
                 print(line)
         print(f"  Saving replaces it with this session's {len(self.series_index)} series: whatever only the")
         print(f"  file holds is lost (the replaced file is kept as {name}.bak1 for three more saves).")
-        print("  Answer n to save nothing and leave the file as it is.")
+        print("  Answer n to leave the file as it is; what was to be saved now is then lost.")
         return term.confirm(term.danger("Replace the index file anyway?") + term.dim(" (y/n): "))
 
     def save_index(self):

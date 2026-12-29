@@ -1123,12 +1123,9 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         self._checkpoint_on_disk = False
         # load_checkpoint found a file and could not read it.
         self._checkpoint_unreadable = False
-        # How many leading entries of the run's results are on disk, in the
-        # checkpoint or its journal, or handed to a save; see _checkpoint_snapshot.
+        # How many leading entries of the run's results are on disk already,
+        # in the checkpoint or its journal; see _write_periodic_checkpoint.
         self._journaled = 0
-        # How many of those have really arrived there: a snapshot counts its
-        # batch as journaled before a thread has written it.
-        self._journal_committed = 0
         self._use_parallel: bool = True
         self._lock = threading.Lock()
         # Set when the worker pool's login has failed even after its one
@@ -1188,17 +1185,19 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         return (mode or UNKNOWN_CHECKPOINT_MODE) if completed else None
 
     @staticmethod
-    def discard_checkpoint(data_dir):
+    def discard_checkpoint(data_dir) -> bool:
         """Delete a checkpoint and its journal -- the menu's "start fresh" answer.
 
         The two belong together: a journal left behind would hand a later
         resume the results of a run the user chose to throw away.
+        Returns False if the checkpoint is still there.
         """
         cp_file = os.path.join(data_dir, ".scrape_checkpoint.json")
         for path in (cp_file, _journal_path(cp_file)):
             with contextlib.suppress(OSError):
                 if os.path.exists(path):
                     os.remove(path)
+        return not os.path.exists(cp_file)
 
     # -- Checkpoint management ---------------------------------------
 
@@ -1288,79 +1287,63 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             self._checkpoint_saved = True
             self._checkpoint_on_disk = True
             self._discard_journal_locked()
-            self._journaled = self._journal_committed = len(self.series_data)
+            self._journaled = len(self.series_data)
 
     def save_checkpoint(self):
         """Synchronous entry point for final/pause/error paths."""
         self._sync_save_checkpoint()
 
-    def _checkpoint_snapshot(self, results: list) -> tuple[list, list, int]:
-        """What one periodic checkpoint records, taken in one step. Caller holds self._lock.
+    def _write_periodic_checkpoint(self, results: list) -> None:
+        """Journal the results not yet on disk, then record the finished links. Runs in a thread.
+
+        `results` is the run's own, still growing list. What to write is read
+        here, under the lock, and not handed over by the caller: the threads
+        can run in any order and a write can fail, and this way every save
+        writes all there is and none can put an older state over a newer one.
 
         The periodic checkpoint used to write completed_links and none of the
         results behind them. Only the final, pause and error paths wrote the
         data, so a run that ended any other way -- the console window closed,
         a crash, a power cut -- left a checkpoint naming hundreds of series as
         done with nothing to show for them. Resuming skipped every one, and
-        their results never reached the index. A resumed run's periodic save
-        did the same to the data its paused predecessor had saved.
-
-        Now the results since the last save travel with the links and are
-        journaled first (_write_periodic_checkpoint), and a link is recorded
-        only once its outcome is on disk. A series that failed is left out: its
-        failure lives only in memory until the run ends, so after a crash it is
-        simply tried again instead of being skipped with no trace on the failed
-        list. The same goes for a series without episodes, which is on that list
-        too. A full save may keep that one: the failed list is written with it.
-
-        Returns (links, new_results, start), where start is how many results
-        earlier saves had taken, so a failed write can hand the batch back.
-        """
-        start = self._journaled
-        new_results = list(results[start:])
-        self._journaled = len(results)
-        failed = {entry.get("link") for entry in self.failed_links if isinstance(entry, dict)}
-        links = [link for link in self.completed_links if link not in failed]
-        return links, new_results, start
-
-    def _write_periodic_checkpoint(self, links: list, new_results: list, start: int) -> None:
-        """Journal this batch's results, then record its links. Runs in a thread.
+        their results never reached the index.
 
         Appending is what keeps this cheap enough to do every CHECKPOINT_EVERY
         series. Writing the whole run's results each time would serialise a
         list that grows to the size of the index, under the GIL, on the core
-        the run is already bound by; the journal writes only this batch.
+        the run is already bound by; the journal gets only the new ones.
 
         The order is the guarantee: the results are fsynced before the
         checkpoint names their links, so a crash between the two leaves results
         nobody points at (dropped on load) rather than links with nothing
         behind them.
+
+        A series that failed is left out: its failure lives only in memory
+        until the run ends, so after a crash it is simply tried again instead
+        of being skipped with no trace on the failed list. The same goes for a
+        series without episodes, which is on that list too. A full save may
+        keep that one: the failed list is written with it.
         """
         with self._lock:
             # A second Ctrl+C can leave this thread behind the run's last save,
             # which holds everything already and must not be replaced by less.
             if not self.checkpointing or self._checkpoint_saved:
                 return
-            if start > self._journal_committed:
-                # The threads run in any order, and an append can fail: a batch
-                # before this one is not on disk. Its links must not be named
-                # yet; the next snapshot takes both batches again.
-                self._journaled = min(self._journaled, self._journal_committed)
-                return
-            if new_results and start + len(new_results) <= self._journal_committed:
-                # A later snapshot took these results again and is on disk
-                # already; its checkpoint names more links than this one would.
-                return
+            # The workers go on meanwhile. They add a series' link last, after
+            # its result or failure, so with the links read first none of them
+            # is without either.
+            completed = set(self.completed_links)
+            failed = {entry.get("link") for entry in list(self.failed_links) if isinstance(entry, dict)}
+            new_results = results[self._journaled :]
             if new_results:
                 try:
                     _append_journal(self.checkpoint_journal, new_results)
                 except OSError as e:
                     logger.error("Failed to save checkpoint journal: %s", error_text(e))
                     _log_traceback()
-                    # Not on disk, so not done: the next snapshot takes them again.
-                    self._journaled = min(self._journaled, start)
                     return
-                self._journal_committed = max(self._journal_committed, start + len(new_results))
+                self._journaled += len(new_results)
+            links = list(completed - failed)
             if not links:
                 # Every series so far failed; they are tried again after a
                 # crash, so there is nothing a checkpoint could record.
@@ -1378,10 +1361,10 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 return
             self._checkpoint_on_disk = True
 
-    async def asave_periodic_checkpoint(self, links: list, new_results: list, start: int) -> None:
+    async def asave_periodic_checkpoint(self, results: list) -> None:
         """Offload the periodic checkpoint to a thread so the event loop stays free."""
         with self._profiler.phase("checkpoint"):
-            await asyncio.to_thread(self._write_periodic_checkpoint, links, new_results, start)
+            await asyncio.to_thread(self._write_periodic_checkpoint, results)
 
     def load_checkpoint(self) -> bool:
         with self._lock:
@@ -1394,7 +1377,6 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 # without them -- so they are journaled again first. Results
                 # read from the journal are already there.
                 self._journaled = 0 if results_in_file else len(self.series_data)
-                self._journal_committed = self._journaled
                 self._checkpoint_saved = False
                 self._checkpoint_on_disk = bool(self.completed_links)
                 return self._checkpoint_on_disk
@@ -2506,10 +2488,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 results,
             )
 
-            # Keep completed_links, progress, and the checkpoint snapshot
-            # consistent under the lock. This prevents a crash window where
-            # completed_links is ahead of the saved series_data.
-            snapshot = None
+            # After the result itself: a periodic checkpoint relies on that order.
             with self._lock:
                 link = info.get("link", "")
                 if link:
@@ -2521,8 +2500,6 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
 
                 progress["done"] += 1
                 done = progress["done"]
-                if done % CHECKPOINT_EVERY == 0 and self.checkpointing:
-                    snapshot = self._checkpoint_snapshot(results)
 
             self._print_progress(
                 done,
@@ -2533,8 +2510,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 predicted_rate=predicted_rate,
             )
 
-            if snapshot is not None:
-                await self.asave_periodic_checkpoint(*snapshot)
+            if done % CHECKPOINT_EVERY == 0 and self.checkpointing:
+                await self.asave_periodic_checkpoint(results)
             if self._check_interrupt_flag():
                 # Stop consuming more work; remaining tasks finish current item.
                 break

@@ -180,12 +180,11 @@ class TestCheckpoint:
     def test_a_failed_save_leaves_its_traceback_in_the_log_file(self, scraper, caplog):
         scraper.completed_links = {"/series/s0"}
         scraper.series_data = [{"link": "/series/s0"}]
-        batch = scraper._checkpoint_snapshot(scraper.series_data)
         with mock.patch.object(sc, "atomic_write_json", side_effect=OSError("disk full")):
-            scraper._write_periodic_checkpoint(*batch)
+            scraper._write_periodic_checkpoint(scraper.series_data)
             scraper.save_checkpoint()
         with mock.patch.object(sc, "_append_journal", side_effect=OSError("disk full")):
-            scraper._write_periodic_checkpoint(*scraper._checkpoint_snapshot([*scraper.series_data, {"link": "/x"}]))
+            scraper._write_periodic_checkpoint([*scraper.series_data, {"link": "/x"}])
         traces = [record for record in caplog.records if record.exc_info]
         assert len(traces) == 3
         assert not [record for record in traces if sc.term.for_console(record)]
@@ -387,10 +386,11 @@ class TestPeriodicCheckpointKeepsItsResults:
         asyncio.run(scraper._scrape_list(_items(25), num_workers=3))
         # The process dies here: run()'s final save never happens.
         resumed = _after_a_crash(scraper)
-        assert len(resumed.completed_links) == 20
+        # The second save was asked for after 20 and also takes what finished meanwhile.
+        assert len(resumed.completed_links) >= 20
         assert {entry["link"] for entry in resumed.series_data} == resumed.completed_links
-        remaining = resumed._filter_completed(_items(25))
-        assert remaining is not None and len(remaining) == 5
+        remaining = resumed._filter_completed(_items(25)) or []
+        assert len(remaining) == 25 - len(resumed.completed_links)
 
     def test_a_run_whose_series_all_failed_so_far_writes_no_empty_checkpoint(self, scraper):
         _fake_pool(scraper, fail={entry["link"] for entry in _items(10)})
@@ -567,35 +567,41 @@ class TestAResumeRetriesWhatFailed:
         sc._append_journal(scraper.checkpoint_journal, [{"link": "/series/s1"}])
         assert _after_a_crash(scraper).completed_links == {"/series/s1"}
 
-    def test_a_batch_waits_for_the_one_before_it(self, scraper):
-        """The threads that write them can finish in the wrong order."""
-        results = [{"link": "/series/s0"}, {"link": "/series/s1"}]
+    @pytest.mark.parametrize("broken", ["_append_journal", "atomic_write_json"])
+    def test_the_save_after_a_failed_one_catches_up(self, scraper, broken):
+        """Whichever of the two files could not be written, nothing is missing or doubled."""
+        results = [{"link": "/series/s0"}]
         scraper.completed_links = {"/series/s0"}
-        first = scraper._checkpoint_snapshot(results[:1])
-        scraper.completed_links = {"/series/s0", "/series/s1"}
-        second = scraper._checkpoint_snapshot(results)
-        scraper._write_periodic_checkpoint(*second)
-        assert not os.path.exists(scraper.checkpoint_file), "s0 has no result on disk yet"
-        scraper._write_periodic_checkpoint(*first)
+        scraper._write_periodic_checkpoint(results)
+        results.append({"link": "/series/s1"})
+        scraper.completed_links.add("/series/s1")
+        with mock.patch.object(sc, broken, side_effect=OSError("disk full")):
+            scraper._write_periodic_checkpoint(results)
         assert _after_a_crash(scraper).completed_links == {"/series/s0"}
-        scraper._write_periodic_checkpoint(*scraper._checkpoint_snapshot(results))
-        assert _after_a_crash(scraper).series_data == results
-
-    def test_an_old_batch_does_not_replace_a_newer_checkpoint(self, scraper):
-        """Its thread was held up; a rejected batch had the results taken again meanwhile."""
-        results = [{"link": f"/series/s{n}"} for n in range(3)]
-        scraper.completed_links = {"/series/s0"}
-        oldest = scraper._checkpoint_snapshot(results[:1])
-        scraper.completed_links = {"/series/s0", "/series/s1"}
-        rejected = scraper._checkpoint_snapshot(results[:2])
-        scraper._write_periodic_checkpoint(*rejected)
-        scraper.completed_links = {entry["link"] for entry in results}
-        scraper._write_periodic_checkpoint(*scraper._checkpoint_snapshot(results))
-        scraper._write_periodic_checkpoint(*oldest)
+        scraper._write_periodic_checkpoint(results)
         after = _after_a_crash(scraper)
         assert after.completed_links == scraper.completed_links
         assert after.series_data == results
-        assert len(sc._read_journal(scraper.checkpoint_journal)) == 3
+        assert len(sc._read_journal(scraper.checkpoint_journal)) == 2
+
+    def test_a_series_that_finishes_during_a_save_is_left_to_the_next(self, scraper):
+        """The workers go on while the thread writes."""
+        results = [{"link": "/series/s0"}]
+        scraper.completed_links = {"/series/s0"}
+        append = sc._append_journal
+
+        def meanwhile(path, entries):
+            results.append({"link": "/series/s1"})
+            scraper.completed_links.add("/series/s1")
+            append(path, entries)
+
+        with mock.patch.object(sc, "_append_journal", meanwhile):
+            scraper._write_periodic_checkpoint(results)
+        assert _after_a_crash(scraper).completed_links == {"/series/s0"}
+        with open(scraper.checkpoint_file, encoding="utf-8") as fh:
+            assert json.load(fh)["completed_links"] == ["/series/s0"]
+        scraper._write_periodic_checkpoint(results)
+        assert _after_a_crash(scraper).series_data == results
 
     def test_a_failed_append_does_not_cost_the_checkpoint_the_run_came_from(self, scraper):
         """The next periodic save replaced that file, and its results were nowhere."""
@@ -603,11 +609,10 @@ class TestAResumeRetriesWhatFailed:
         scraper.series_data = [{"link": "/series/s0"}]
         scraper.save_checkpoint()
         resumed = _after_a_crash(scraper)
-        first = resumed._checkpoint_snapshot(resumed.series_data)
-        second = resumed._checkpoint_snapshot(resumed.series_data)
         with mock.patch.object(sc, "_append_journal", side_effect=OSError("disk full")):
-            resumed._write_periodic_checkpoint(*first)
-        resumed._write_periodic_checkpoint(*second)
+            resumed._write_periodic_checkpoint(resumed.series_data)
+        assert _after_a_crash(resumed).series_data == [{"link": "/series/s0"}]
+        resumed._write_periodic_checkpoint(resumed.series_data)
         assert _after_a_crash(resumed).series_data == [{"link": "/series/s0"}]
 
     def test_a_link_whose_result_was_lost_is_not_saved_as_done(self, scraper):
@@ -621,17 +626,16 @@ class TestAResumeRetriesWhatFailed:
         scraper.completed_links = {"/series/s0", "/series/s1"}
         scraper.series_data = [{"link": "/series/s0"}, {"link": "/series/s1"}]
         scraper.save_checkpoint()
-        scraper._write_periodic_checkpoint(["/series/s0"], [{"link": "/series/s0"}], 0)
-        scraper._write_periodic_checkpoint(["/series/s0"], [], 2)
+        scraper._write_periodic_checkpoint(scraper.series_data)
         assert len(_after_a_crash(scraper).series_data) == 2
 
     def test_the_first_batch_after_a_resume_is_saved_at_once(self, scraper):
         scraper.completed_links = {"/series/s0"}
-        scraper._write_periodic_checkpoint(*scraper._checkpoint_snapshot([{"link": "/series/s0"}]))
+        scraper._write_periodic_checkpoint([{"link": "/series/s0"}])
         resumed = _after_a_crash(scraper)
         resumed.completed_links.add("/series/s1")
         resumed.series_data.append({"link": "/series/s1"})
-        resumed._write_periodic_checkpoint(*resumed._checkpoint_snapshot(resumed.series_data))
+        resumed._write_periodic_checkpoint(resumed.series_data)
         assert _after_a_crash(resumed).completed_links == {"/series/s0", "/series/s1"}
 
     def test_a_save_that_fails_after_a_good_one_leaves_the_earlier_checkpoint(self, scraper):

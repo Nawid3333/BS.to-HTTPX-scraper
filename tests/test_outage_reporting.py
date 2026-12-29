@@ -361,7 +361,7 @@ class TestOutageIsNotABug:
             scraper.completed_links = {LINK}
             scraper.series_data = [{"link": LINK}]
             scraper._checkpoint_mode = "new_only"
-            scraper._write_periodic_checkpoint([LINK], [{"link": LINK}], 0)
+            scraper._write_periodic_checkpoint(scraper.series_data)
             write.side_effect = OSError("disk full")
             raise httpx.ConnectTimeout("")
 

@@ -1145,6 +1145,12 @@ def show_menu():
     print("  0. Exit\n")
 
 
+def _discard_checkpoint():
+    """Delete the old checkpoint; say so if that failed, as the menu may offer it again."""
+    if not BsToScraper.discard_checkpoint(DATA_DIR):
+        print(term.warn("  ⚠ The old checkpoint could not be deleted. The first save of this run replaces it."))
+
+
 def _check_checkpoint(expected_mode=None):
     """Check for existing checkpoint, prompt to resume or discard.
 
@@ -1159,7 +1165,7 @@ def _check_checkpoint(expected_mode=None):
     if saved_mode == UNREADABLE_CHECKPOINT:
         print("\n\u26a0 A checkpoint of an earlier run could not be read. A second try may work.\n")
         if term.confirm(term.danger("Discard it and start fresh?") + term.dim(" (y/n): ")):
-            BsToScraper.discard_checkpoint(DATA_DIR)
+            _discard_checkpoint()
             return {"ok": True, "resume": False}
         return {"ok": False, "resume": False}
 
@@ -1172,7 +1178,7 @@ def _check_checkpoint(expected_mode=None):
         if term.confirm("Resume from checkpoint? (y/n): "):
             return {"ok": True, "resume": True}
         if term.confirm(term.danger("Discard old checkpoint and start fresh?") + term.dim(" (y/n): ")):
-            BsToScraper.discard_checkpoint(DATA_DIR)
+            _discard_checkpoint()
             return {"ok": True, "resume": False}
         return {"ok": False, "resume": False}
 
@@ -1180,7 +1186,7 @@ def _check_checkpoint(expected_mode=None):
     print(f'\n\u26a0 A checkpoint exists from a different mode: "{saved_label}"')
     print(f'   You are about to run: "{expected_label}"\n')
     if term.confirm(term.danger("Discard the old checkpoint and continue?") + term.dim(" (y/n): ")):
-        BsToScraper.discard_checkpoint(DATA_DIR)
+        _discard_checkpoint()
         return {"ok": True, "resume": False}
     return {"ok": False, "resume": False}
 
