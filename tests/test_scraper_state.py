@@ -112,9 +112,44 @@ class TestCheckpoint:
         scraper.save_checkpoint()
         assert Scraper.get_checkpoint_mode(str(tmp_path)) == "new_only"
 
-    def test_reading_the_mode_of_a_corrupt_file_returns_none(self, tmp_path):
+    def test_a_corrupt_file_is_reported_as_unreadable(self, tmp_path):
+        """As None it was never mentioned, and the next run replaced it."""
         (tmp_path / ".scrape_checkpoint.json").write_text("{not json", encoding="utf-8")
-        assert Scraper.get_checkpoint_mode(str(tmp_path)) is None
+        assert Scraper.get_checkpoint_mode(str(tmp_path)) == sc.UNREADABLE_CHECKPOINT
+
+    @pytest.mark.parametrize("saved", [["/series/s0"], {"completed_links": ["/series/s0"]}])
+    def test_a_checkpoint_that_names_no_run_type_is_still_offered(self, scraper, tmp_path, saved):
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump(saved, fh)
+        assert Scraper.get_checkpoint_mode(str(tmp_path)) == sc.UNKNOWN_CHECKPOINT_MODE
+
+    def test_a_checkpoint_that_names_no_run_type_takes_the_resuming_run_s(self, scraper, tmp_path):
+        """Option 3 resumed one, and it was saved again as a batch run."""
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump(["/series/s0"], fh)
+
+        async def pool(**_kwargs):
+            raise sc.ScrapingPausedError("paused")
+
+        scraper._async_run = pool
+        scraper.run(resume_only=True, checkpoint_mode="unwatched")
+        assert Scraper.get_checkpoint_mode(str(tmp_path)) == "unwatched"
+
+    def test_a_journal_that_cannot_be_read_does_not_make_its_series_undone(self, scraper, tmp_path):
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump({"completed_links": ["/series/s0"], "without_results": [], "mode": "all_series"}, fh)
+        os.mkdir(scraper.checkpoint_journal)  # opening a folder fails with an OSError on every system
+        assert Scraper.get_checkpoint_mode(str(tmp_path)) == sc.UNREADABLE_CHECKPOINT
+
+    def test_a_resume_that_cannot_read_its_checkpoint_leaves_it_alone(self, scraper):
+        """It said "not found", started fresh and replaced the saved run."""
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        scraper._async_run = mock.Mock(side_effect=AssertionError("must not scrape"))
+        with pytest.raises(RuntimeError, match="could not be read"):
+            scraper.run(resume_only=True)
+        with open(scraper.checkpoint_file, encoding="utf-8") as fh:
+            assert fh.read() == "{not json"
 
 
 # ── failed and ignored lists ────────────────────────────────────────────────

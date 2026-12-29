@@ -294,16 +294,6 @@ class TestEmptyCheckpoint:
         (tmp_path / ".scrape_checkpoint.json").write_text(json.dumps(payload), encoding="utf-8")
         assert Scraper.get_checkpoint_mode(str(tmp_path)) is None
 
-    def test_an_unreadable_checkpoint_is_not_replaced_by_nothing(self, scraper):
-        """A resume that could not read the file and then failed must not wipe it."""
-        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
-            fh.write("{not json")
-        _fail_with(scraper, SiteRequestError("down"))
-        with pytest.raises(SiteRequestError):
-            scraper.run(resume_only=True)
-        with open(scraper.checkpoint_file, encoding="utf-8") as fh:
-            assert fh.read() == "{not json"
-
 
 class TestPauseMessage:
     def test_a_pause_before_the_first_result_promises_no_resume(self, scraper, capsys):

@@ -471,7 +471,8 @@ def _read_journal(path: str) -> list[dict]:
 
     A line that does not parse is the tail a crash cut off mid-append, and is
     skipped: the checkpoint never named its link, so the series it belonged
-    to is simply scraped again.
+    to is simply scraped again. A journal that is there but cannot be read
+    raises OSError: read as empty, it would make every series look undone.
     """
     entries: list[dict] = []
     try:
@@ -488,10 +489,14 @@ def _read_journal(path: str) -> list[dict]:
                     entries.append(entry)
     except FileNotFoundError:
         return []
-    except OSError as exc:
-        logger.error("Could not read the checkpoint journal %s: %s", path, exc)
-        return []
     return entries
+
+
+# What get_checkpoint_mode says of a checkpoint that names no run type (older
+# versions wrote such files), and of one it could not read. Either may hold a
+# run's results, so the menu asks before a new run replaces it.
+UNKNOWN_CHECKPOINT_MODE = "unknown"
+UNREADABLE_CHECKPOINT = "unreadable"
 
 
 def _merge_checkpoint_results(saved: list, journaled: list, completed: set) -> list:
@@ -1099,6 +1104,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         # usable checkpoint is there; see resumable and earlier_checkpoint.
         self._checkpoint_saved = False
         self._checkpoint_on_disk = False
+        # load_checkpoint found a file and could not read it.
+        self._checkpoint_unreadable = False
         # How many leading entries of the run's results are already on disk,
         # in the checkpoint or its journal; see _checkpoint_snapshot.
         self._journaled = 0
@@ -1153,15 +1160,15 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             ".scrape_checkpoint.json",
         )
         try:
-            if os.path.exists(cp_file):
-                completed, _results, mode, _results_in_file = _read_checkpoint(cp_file)
-                # Without a completed link there is nothing to resume, so the
-                # menu must not offer it; load_checkpoint says no to it too.
-                if completed:
-                    return mode
-        except Exception:  # pylint: disable=broad-exception-caught
-            pass
-        return None
+            completed, _results, mode, _results_in_file = _read_checkpoint(cp_file)
+        except FileNotFoundError:
+            return None
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.error("Could not read the checkpoint %s: %s", cp_file, error_text(exc), extra=term.FILE_ONLY)
+            return UNREADABLE_CHECKPOINT
+        # Without a completed link there is nothing to resume, so the
+        # menu must not offer it; load_checkpoint says no to it too.
+        return (mode or UNKNOWN_CHECKPOINT_MODE) if completed else None
 
     @staticmethod
     def discard_checkpoint(data_dir):
@@ -1361,11 +1368,9 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
     def load_checkpoint(self) -> bool:
         with self._lock:
             try:
-                if not os.path.exists(self.checkpoint_file):
-                    return False
-                self.completed_links, self.series_data, self._checkpoint_mode, results_in_file = _read_checkpoint(
-                    self.checkpoint_file
-                )
+                self.completed_links, self.series_data, mode, results_in_file = _read_checkpoint(self.checkpoint_file)
+                # A file without a run type takes the one of the run that resumes it.
+                self._checkpoint_mode = mode or self._checkpoint_mode
                 self._links_without_results = self.completed_links - _result_links(self.series_data)
                 # Results that came out of the checkpoint file itself exist
                 # nowhere else, and the next periodic save rewrites that file
@@ -1375,8 +1380,11 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 self._journal_committed = self._journaled
                 self._checkpoint_on_disk = bool(self.completed_links)
                 return self._checkpoint_on_disk
+            except FileNotFoundError:
+                return False
             except Exception as e:
                 logger.error("Failed to load checkpoint: %s", e)
+                self._checkpoint_unreadable = True
                 return False
 
     def clear_checkpoint(self):
@@ -3167,10 +3175,10 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
 
         self.checkpointing = bool(checkpoint) and not single_url
         if self.checkpointing and not resume_only:
-            # A fresh run starts without a checkpoint or journal. main.py only
-            # starts one once any earlier checkpoint is resumed or discarded, so
-            # whatever is left here -- one it did not offer, say -- is nothing
-            # the user can still resume, and must not mix with this run's.
+            # A fresh run starts without a checkpoint or journal. main.py asks
+            # about every earlier one that names a finished series or cannot be
+            # read, so what is left here holds nothing to resume, and must not
+            # mix with this run's.
             self.clear_checkpoint()
 
         # Clear any stale pause file from a previous run
@@ -3210,14 +3218,17 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
 
     def _run_and_save(self, single_url, url_list, new_only, resume_only, retry_failed):
         """The body of run(), with its pause and failure paths; see run()."""
-        try:
-            if resume_only:
-                if self.load_checkpoint():
-                    count = len(self.completed_links)
-                    print(f"\u2192 Resuming from checkpoint ({count} series already done)")
-                else:
-                    print("\u26a0 No checkpoint found. Starting fresh...")
+        if resume_only:
+            if self.load_checkpoint():
+                count = len(self.completed_links)
+                print(f"\u2192 Resuming from checkpoint ({count} series already done)")
+            elif self._checkpoint_unreadable:
+                # Going on would replace the results the user asked to resume.
+                raise RuntimeError("the checkpoint could not be read; it is left as it was, so try again")
+            else:
+                print("\u26a0 No checkpoint found. Starting fresh...")
 
+        try:
             asyncio.run(
                 self._async_run(
                     single_url=single_url,
