@@ -162,6 +162,18 @@ class TestOutageIsNotABug:
             scraper.run()
         assert [record for record in caplog.records if record.exc_info]
 
+    def test_a_bug_in_one_series_leaves_its_traceback_in_the_log_file(self, scraper, caplog):
+        async def broken(_client, _info):
+            raise KeyError("boom")
+
+        scraper._scrape_one_series = broken
+        scraper._acquire_client = lambda: asyncio.sleep(0, result=object())
+        scraper._release_client = lambda: asyncio.sleep(0)
+        asyncio.run(scraper._scrape_list([{"title": "Alpha", "link": LINK, "url": f"https://site.test{LINK}"}]))
+        (record,) = [r for r in caplog.records if r.exc_info]
+        assert not main._console_handler.filter(record), "the console gets one line"
+        assert [r for r in caplog.records if "unexpected error" in r.getMessage() and main._console_handler.filter(r)]
+
     def test_the_menu_reports_a_network_error(self, scraper, capsys):
         _fail_with(scraper, httpx.ConnectTimeout(""))
         assert _run_from_menu(scraper) is None
@@ -242,8 +254,9 @@ class TestOutageIsNotABug:
 
         async def fail_after_a_periodic_save(**_kwargs):
             scraper.completed_links = {LINK}
+            scraper.series_data = [{"link": LINK}]
             scraper._checkpoint_mode = "new_only"
-            scraper._write_periodic_checkpoint([LINK], [], 0)
+            scraper._write_periodic_checkpoint([LINK], [{"link": LINK}], 0)
             write.side_effect = OSError("disk full")
             raise httpx.ConnectTimeout("")
 

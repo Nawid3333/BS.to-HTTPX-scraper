@@ -66,7 +66,7 @@ class TestCheckpoint:
     def test_series_data_is_only_stored_when_asked_for(self, scraper):
         """The frequent writer omits the payload; the final one includes it."""
         scraper.completed_links = {"/serie/a"}
-        scraper.series_data = [{"title": "Alpha"}]
+        scraper.series_data = [{"title": "Alpha", "link": "/serie/a"}]
 
         def stored() -> dict:
             with open(scraper.checkpoint_file, encoding="utf-8") as fh:
@@ -455,6 +455,62 @@ class TestAResumeRetriesWhatFailed:
         ):
             self._run(scraper, 2)
         assert _after_a_crash(scraper).completed_links == set()
+
+    def test_a_failure_a_resumed_run_of_an_older_version_carried_on_is_given_back(self, scraper):
+        """Its periodic save knew only its own failures, not those it was resumed with."""
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump({"completed_links": ["/series/s0", "/series/s1"], "mode": "all_series"}, fh)
+        sc._append_journal(scraper.checkpoint_journal, [{"link": "/series/s0"}])
+        assert scraper.load_checkpoint() is True
+        assert scraper.completed_links == {"/series/s0"}
+
+    def test_links_whose_results_never_reached_the_journal_are_scraped_again(self, scraper):
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            saved = {"completed_links": ["/series/s0", "/series/s1"], "without_results": [], "mode": "all_series"}
+            json.dump(saved, fh)
+        sc._append_journal(scraper.checkpoint_journal, [{"link": "/series/s1"}])
+        assert _after_a_crash(scraper).completed_links == {"/series/s1"}
+
+    def test_a_batch_waits_for_the_one_before_it(self, scraper):
+        """The threads that write them can finish in the wrong order."""
+        results = [{"link": "/series/s0"}, {"link": "/series/s1"}]
+        scraper.completed_links = {"/series/s0"}
+        first = scraper._checkpoint_snapshot(results[:1])
+        scraper.completed_links = {"/series/s0", "/series/s1"}
+        second = scraper._checkpoint_snapshot(results)
+        scraper._write_periodic_checkpoint(*second)
+        assert not os.path.exists(scraper.checkpoint_file), "s0 has no result on disk yet"
+        scraper._write_periodic_checkpoint(*first)
+        assert _after_a_crash(scraper).completed_links == {"/series/s0"}
+        scraper._write_periodic_checkpoint(*scraper._checkpoint_snapshot(results))
+        assert _after_a_crash(scraper).series_data == results
+
+    def test_a_failed_append_does_not_cost_the_checkpoint_the_run_came_from(self, scraper):
+        """The next periodic save replaced that file, and its results were nowhere."""
+        scraper.completed_links = {"/series/s0"}
+        scraper.series_data = [{"link": "/series/s0"}]
+        scraper.save_checkpoint(include_data=True)
+        resumed = _after_a_crash(scraper)
+        first = resumed._checkpoint_snapshot(resumed.series_data)
+        second = resumed._checkpoint_snapshot(resumed.series_data)
+        with mock.patch.object(sc, "_append_journal", side_effect=OSError("disk full")):
+            resumed._write_periodic_checkpoint(*first)
+        resumed._write_periodic_checkpoint(*second)
+        assert _after_a_crash(resumed).series_data == [{"link": "/series/s0"}]
+
+    def test_a_link_whose_result_was_lost_is_not_saved_as_done(self, scraper):
+        """A second Ctrl+C can end the run before its results are handed over."""
+        scraper.completed_links = {"/series/s0"}
+        scraper.save_checkpoint(include_data=True)
+        assert not os.path.exists(scraper.checkpoint_file)
+        assert not scraper.resumable
+
+    def test_a_late_periodic_save_does_not_replace_the_last_one(self, scraper):
+        scraper.completed_links = {"/series/s0", "/series/s1"}
+        scraper.series_data = [{"link": "/series/s0"}, {"link": "/series/s1"}]
+        scraper.save_checkpoint(include_data=True)
+        scraper._write_periodic_checkpoint(["/series/s0"], [{"link": "/series/s0"}], 0)
+        assert len(_after_a_crash(scraper).series_data) == 2
 
     def test_a_checkpoint_without_results_survives_being_saved_again(self, scraper):
         """Resumed, stopped by an outage, saved: its links must still count next time."""
