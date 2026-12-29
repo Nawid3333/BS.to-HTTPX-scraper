@@ -111,6 +111,21 @@ class TestLoginThatGetsNoAnswer:
         with pytest.raises(SiteRequestError, match="no answer in time"):
             asyncio.run(login())
 
+    @pytest.mark.parametrize("status", [501, 507, 522])
+    def test_any_server_error_on_the_check_after_the_login_is_an_outage(self, scraper, status):
+        """Only the common ones were; the rest read as a page that shows no login."""
+
+        def answer(request):
+            is_login = request.url.path.endswith("/login")
+            return httpx.Response(200 if is_login else status, text="<html><body></body></html>")
+
+        async def login():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
+                await scraper._login_client(client)
+
+        with mock.patch.object(sc, "_BACKOFF_BASE", 0), pytest.raises(SiteRequestError, match=f"HTTP {status}"):
+            asyncio.run(login())
+
     @pytest.mark.parametrize("method", ["GET", "POST"])
     @pytest.mark.parametrize("status", [429, 503])
     def test_an_overloaded_site_is_not_a_rejected_login(self, scraper, method, status):

@@ -149,9 +149,7 @@ def _account_name_from_doc(doc) -> str | None:
 
 
 # ── Transient-failure handling ──────────────────────────────────────────────
-# Status codes worth a second attempt. A 404 is a real answer about a real
-# series and must never be retried; these are the site saying "not now".
-_RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+# How often a request is tried in all; see _get and _is_outage_status.
 _MAX_ATTEMPTS = 3
 # How many times one run may recover from a mid-run session expiry.
 _MAX_RELOGINS = 3
@@ -424,8 +422,11 @@ def _retry_after_seconds(resp) -> float | None:
 
 
 def _is_outage_status(status_code: int) -> bool:
-    """True for an answer that says the site is unwell, not that a login was refused."""
-    return status_code >= 500 or status_code in _RETRY_STATUS
+    """True for the site saying "not now": worth a second attempt, and no verdict on a login.
+
+    A 404 is a real answer about a real series and must never be retried.
+    """
+    return status_code == 429 or status_code >= 500
 
 
 def error_text(exc: BaseException) -> str:
@@ -1276,7 +1277,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         only once its outcome is on disk. A series that failed is left out: its
         failure lives only in memory until the run ends, so after a crash it is
         simply tried again instead of being skipped with no trace on the failed
-        list.
+        list. The same goes for a series without episodes, which is on that list
+        too. A full save may keep that one: the failed list is written with it.
 
         Returns (links, new_results, start), where start is how far the journal
         had got, so a failed write can hand the batch back.
@@ -1895,7 +1897,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             except httpx.HTTPError as exc:
                 last_exc = exc
             else:
-                if resp.status_code not in _RETRY_STATUS:
+                if not _is_outage_status(resp.status_code):
                     self._rate_guard.reward()
                     return resp
                 if resp.status_code in (429, 503):
