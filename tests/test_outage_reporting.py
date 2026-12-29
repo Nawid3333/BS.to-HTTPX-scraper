@@ -294,6 +294,16 @@ class TestEmptyCheckpoint:
         (tmp_path / ".scrape_checkpoint.json").write_text(json.dumps(payload), encoding="utf-8")
         assert Scraper.get_checkpoint_mode(str(tmp_path)) is None
 
+    def test_a_resume_of_an_unreadable_one_says_so(self, scraper, capsys):
+        """It was reported as an unexpected error."""
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        _run_from_menu(scraper, resume_only=True)
+        out = capsys.readouterr().out
+        assert "The checkpoint could not be read" in out
+        assert "Unexpected error" not in out
+        assert os.path.exists(scraper.checkpoint_file)
+
 
 class TestPauseMessage:
     def test_a_pause_before_the_first_result_promises_no_resume(self, scraper, capsys):

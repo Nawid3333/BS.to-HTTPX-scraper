@@ -53,6 +53,7 @@ from src.scraper import (
     UNKNOWN_CHECKPOINT_MODE,
     UNREADABLE_CHECKPOINT,
     BsToScraper,
+    CheckpointUnreadableError,
     ScrapingPausedError,
     SiteRequestError,
     error_text,
@@ -1310,13 +1311,17 @@ def _run_scrape_and_save(
     except (KeyboardInterrupt, SystemExit):
         print("\n⚠ Scraping interrupted by Ctrl+C")
         if scraper is not None and scraper.series_data:
-            scraper.save_checkpoint(include_data=True)
+            scraper.save_checkpoint()
             scraper.save_failed_series()
             _print_resume_hint(scraper, "✓ Checkpoint saved — resume with option 1/2/3/5/6.")
         if scraper is not None and scraper.failed_links:
             print(f"\n⚠ {len(scraper.failed_links)} series failed.")
             print("→ Use option 6 (Retry failed series) to rescrape these later.")
         return scraper
+    except CheckpointUnreadableError:
+        # load_checkpoint logged the reason.
+        print("\n✗ The checkpoint could not be read, so nothing was scraped. It is left as it was.")
+        print(term.dim("  Try again; if it stays unreadable, the menu offers to discard it."))
     except (OSError, SiteRequestError) as exc:
         print(f"\n✗ Network error occurred: {error_text(exc)}")
         _print_resume_hint(scraper, "→ What was scraped so far is kept in the checkpoint; run it again to resume.")
