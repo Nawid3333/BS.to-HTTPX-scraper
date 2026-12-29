@@ -442,6 +442,11 @@ def error_text(exc: BaseException) -> str:
     return f"no answer in time ({name})" if isinstance(exc, httpx.TimeoutException) else name
 
 
+def _log_traceback() -> None:
+    """The traceback of the error being handled, for the log file only: the console had its line."""
+    logger.error("Traceback of that error:", exc_info=True, extra=term.FILE_ONLY)
+
+
 def _journal_path(checkpoint_file: str) -> str:
     """Where a checkpoint keeps the results its periodic saves have recorded."""
     return os.path.splitext(checkpoint_file)[0] + ".journal.jsonl"
@@ -549,7 +554,11 @@ def _read_checkpoint(checkpoint_file: str) -> tuple[set, list, str | None, bool]
     saved = [
         s for s in (data.get("series_data") if is_dict else None) or [] if isinstance(s, dict) and not s.get("_error")
     ]
-    journaled = [entry for entry in _read_journal(_journal_path(checkpoint_file)) if not entry.get("_error")]
+    journaled = []
+    if not completed <= _result_links(saved):
+        # Only then can the journal add something. A full save leaves none
+        # behind, and one it could not delete must not get in the way.
+        journaled = [entry for entry in _read_journal(_journal_path(checkpoint_file)) if not entry.get("_error")]
     results = _merge_checkpoint_results(saved, journaled, completed)
     return completed & _result_links(results), results, data.get("mode") if is_dict else None, bool(saved)
 
@@ -1266,7 +1275,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 # more than keeping a history of it.
                 atomic_write_json(self.checkpoint_file, payload, indent=None, backup=False)
             except Exception as e:
-                logger.error("Failed to save checkpoint: %s", e)
+                logger.error("Failed to save checkpoint: %s", error_text(e))
+                _log_traceback()
                 self._checkpoint_saved = False
                 return
             self._checkpoint_saved = True
@@ -1335,7 +1345,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 try:
                     _append_journal(self.checkpoint_journal, new_results)
                 except OSError as e:
-                    logger.error("Failed to save checkpoint journal: %s", e)
+                    logger.error("Failed to save checkpoint journal: %s", error_text(e))
+                    _log_traceback()
                     # Not on disk, so not done: the next snapshot takes them again.
                     self._journaled = min(self._journaled, start)
                     return
@@ -1352,7 +1363,8 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             try:
                 atomic_write_json(self.checkpoint_file, payload, indent=None, backup=False)
             except Exception as e:
-                logger.error("Failed to save checkpoint: %s", e)
+                logger.error("Failed to save checkpoint: %s", error_text(e))
+                _log_traceback()
                 return
             self._checkpoint_on_disk = True
 
@@ -1373,6 +1385,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 # read from the journal are already there.
                 self._journaled = 0 if results_in_file else len(self.series_data)
                 self._journal_committed = self._journaled
+                self._checkpoint_saved = False
                 self._checkpoint_on_disk = bool(self.completed_links)
                 return self._checkpoint_on_disk
             except FileNotFoundError:
@@ -2022,7 +2035,11 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
             # One shared session serves the whole run, so an expiry here would
             # otherwise fail every remaining series. Re-login once and retry
             # this page; only give up if the second look is still logged out.
-            if await self._relogin_shared_client(client):
+            try:
+                logged_back_in = await self._relogin_shared_client(client)
+            except SiteRequestError as exc:
+                return self._error_result(info, error_text(exc))
+            if logged_back_in:
                 try:
                     resp = await self._get(client, url)
                 except httpx.HTTPError as exc:
@@ -2069,7 +2086,11 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         if self._any_season_logged_out(season_pages):
             season_pages = await self._reread_anonymous_seasons(client, season_links, season_pages)
         if self._any_season_logged_out(season_pages):
-            if await self._relogin_shared_client(client):
+            try:
+                logged_back_in = await self._relogin_shared_client(client)
+            except SiteRequestError as exc:
+                return self._error_result(info, error_text(exc))
+            if logged_back_in:
                 season_pages = self._parse_season_pages(await self._fetch_season_pages(client, season_links))
             if self._any_season_logged_out(season_pages):
                 logger.error("Season pages served logged out for %s", url)
@@ -2278,12 +2299,14 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
     async def _session_still_valid(self, client) -> bool:
         """True if the shared session still reads as logged in; False on any doubt.
 
-        Reads the page a login is verified against. Any failure to fetch or
-        parse it counts as "not valid", so the caller falls back to logging in
-        exactly as before.
+        Reads the page a login is verified against. A page that cannot be read
+        counts as "not valid", so the caller falls back to logging in. One the
+        site did not serve says nothing about the session: SiteRequestError.
         """
         try:
             resp = await self._get(client, _series_list_url(self.site_url))
+        except httpx.HTTPError as exc:
+            raise SiteRequestError(error_text(exc)) from exc
         except Exception:  # pylint: disable=broad-exception-caught
             return False
         doc = make_doc(resp.text)
@@ -2297,6 +2320,9 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
         each fire their own login -- that is what made a sibling site start
         refusing logins outright -- so the lock plus the counter means the
         first one re-logs in and the rest simply reuse the result.
+
+        Raises SiteRequestError if the site does not answer: an outage, not an
+        expired session.
         """
         async with self._client_lock:
             generation = self._session_generation
@@ -2324,7 +2350,11 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                 logger.warning("Session had expired; logged back in (attempt %d)", self._relogin_count)
                 return True
             except Exception as exc:  # pylint: disable=broad-exception-caught
-                logger.error("Re-login after session expiry failed: %s", exc)
+                logger.error("Re-login after session expiry failed: %s", error_text(exc))
+                if isinstance(exc, SiteRequestError):
+                    raise
+                if not isinstance(exc, RuntimeError):  # a RuntimeError is a rejected login
+                    _log_traceback()
                 return False
 
     async def _acquire_client(self):
@@ -2449,8 +2479,7 @@ class BsToScraper:  # pylint: disable=too-many-instance-attributes
                     error_text(exc),
                 )
                 if not isinstance(exc, (SiteRequestError, httpx.HTTPError)):
-                    # The console gets the line above; the traceback goes to the log file.
-                    logger.error("Traceback of that error:", exc_info=True, extra=term.FILE_ONLY)
+                    _log_traceback()
                 result = self._error_result(
                     info,
                     f"unexpected error: {error_text(exc)}",

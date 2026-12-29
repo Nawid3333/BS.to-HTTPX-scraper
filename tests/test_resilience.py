@@ -1822,6 +1822,30 @@ class TestAFailedReloginKeepsTheSharedSession(QuietCase):
         self.assertTrue(recovered, "a single 502 on the check page failed the re-login")
         self.assertFalse(client.is_closed)
 
+    def test_a_site_that_goes_down_is_not_reported_as_an_expired_session(self):
+        class GoingDown(_FakeSite):
+            """Series pages still come, logged out; everything else, or only the login, is down."""
+
+            only_login_is_down = False
+
+            def handler(self, request):
+                path = request.url.path
+                down = "login" in path or not self.only_login_is_down
+                if down and path.rstrip("/") != self.series_path:
+                    return httpx.Response(503, text=BAD_GATEWAY)
+                return super().handler(request)
+
+        for only_login, logins in ((False, 0), (True, 1)):
+            with self.subTest(only_login=only_login):
+                fake = GoingDown(session=False)
+                fake.only_login_is_down = only_login
+                scraper = SCRAPER_CLS()
+                info = {"title": "Show", "link": fake.series_path, "url": site.SERIES_URL}
+                result = asyncio.run(scraper._scrape_one_series(fake.client(), info))
+                self.assertIn("503", result["_error_reason"])
+                self.assertNotIn("session expired", result["_error_reason"])
+                self.assertEqual(scraper._relogin_count, logins, "an unanswered check is no login attempt")
+
     def test_a_login_that_did_not_take_leaves_the_session_open(self):
         recovered, client = self._relogin(_FakeSite(session=False, login_works=False))
         self.assertFalse(recovered)

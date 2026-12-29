@@ -1333,11 +1333,7 @@ def _run_scrape_and_save(
         logger.exception("File error in %s", description, extra=term.FILE_ONLY)
     except Exception as exc:  # pylint: disable=broad-exception-caught
         print(f"\n✗ Unexpected error: {error_text(exc)}")
-        logger.error(
-            "Unexpected error in %s: %s",
-            description,
-            error_text(exc),
-        )
+        logger.exception("Unexpected error in %s", description, extra=term.FILE_ONLY)
     return None
 
 

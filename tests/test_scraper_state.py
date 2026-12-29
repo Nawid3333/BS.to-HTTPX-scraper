@@ -130,6 +130,36 @@ class TestCheckpoint:
         os.mkdir(scraper.checkpoint_journal)  # opening a folder fails with an OSError on every system
         assert Scraper.get_checkpoint_mode(str(tmp_path)) == sc.UNREADABLE_CHECKPOINT
 
+    def test_a_complete_checkpoint_does_not_need_its_journal(self, scraper, tmp_path):
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            saved = {"completed_links": ["/series/s0"], "mode": "all_series", "series_data": [{"link": "/series/s0"}]}
+            json.dump(saved, fh)
+        os.mkdir(scraper.checkpoint_journal)
+        assert Scraper.get_checkpoint_mode(str(tmp_path)) == "all_series"
+        assert scraper.load_checkpoint() is True
+
+    def test_a_loaded_checkpoint_is_not_one_this_run_saved(self, scraper):
+        """Counted as saved, it kept the run's periodic saves from writing."""
+        scraper.completed_links = {"/series/s0"}
+        scraper.series_data = [{"link": "/series/s0"}]
+        scraper.save_checkpoint()
+        assert scraper.resumable
+        assert scraper.load_checkpoint() is True
+        assert scraper.earlier_checkpoint and not scraper.resumable
+
+    def test_a_failed_save_leaves_its_traceback_in_the_log_file(self, scraper, caplog):
+        scraper.completed_links = {"/series/s0"}
+        scraper.series_data = [{"link": "/series/s0"}]
+        batch = scraper._checkpoint_snapshot(scraper.series_data)
+        with mock.patch.object(sc, "atomic_write_json", side_effect=OSError("disk full")):
+            scraper._write_periodic_checkpoint(*batch)
+            scraper.save_checkpoint()
+        with mock.patch.object(sc, "_append_journal", side_effect=OSError("disk full")):
+            scraper._write_periodic_checkpoint(*scraper._checkpoint_snapshot([*scraper.series_data, {"link": "/x"}]))
+        traces = [record for record in caplog.records if record.exc_info]
+        assert len(traces) == 3
+        assert not [record for record in traces if sc.term.for_console(record)]
+
     def test_a_resume_that_cannot_read_its_checkpoint_leaves_it_alone(self, scraper):
         """It said "not found", started fresh and replaced the saved run."""
         with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
@@ -368,11 +398,12 @@ class TestPeriodicCheckpointKeepsItsResults:
 
     def test_a_journal_the_last_save_left_behind_does_not_replace_newer_results(self, scraper):
         """The run died, or could not delete it, right after its full save."""
-        scraper.completed_links = {"/series/s0"}
-        scraper.series_data = [{"link": "/series/s0", "total_episodes": 12}]
-        scraper.save_checkpoint()
-        sc._append_journal(scraper.checkpoint_journal, [{"link": "/series/s0", "total_episodes": 0}])
-        assert _after_a_crash(scraper).series_data == scraper.series_data
+        newer = {"link": "/series/s0", "total_episodes": 12}
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump({"completed_links": ["/series/s0", "/series/s1"], "series_data": [newer]}, fh)
+        older = {"link": "/series/s0", "total_episodes": 0}
+        sc._append_journal(scraper.checkpoint_journal, [older, {"link": "/series/s1"}])
+        assert _after_a_crash(scraper).series_data == [newer, {"link": "/series/s1"}]
 
     def test_discarding_a_checkpoint_removes_its_journal(self, scraper, tmp_path):
         with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:

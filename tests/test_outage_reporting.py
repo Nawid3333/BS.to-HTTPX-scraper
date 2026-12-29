@@ -205,6 +205,17 @@ class TestOutageIsNotABug:
         assert "Network error" not in out
         assert [r for r in caplog.records if r.getMessage().startswith("File error") and r.exc_info]
 
+    def test_a_bug_after_the_scrape_leaves_its_traceback_in_the_log_file(self, scraper, capsys, caplog):
+        async def nothing(**_kwargs):
+            return None
+
+        scraper._async_run = nothing
+        with mock.patch.object(scraper, "clear_checkpoint", side_effect=[None, KeyError("boom")]):
+            _run_from_menu(scraper)
+        assert "Unexpected error: 'boom'" in capsys.readouterr().out
+        (record,) = [r for r in caplog.records if r.exc_info]
+        assert not main._console_handler.filter(record)
+
     @pytest.mark.parametrize(("status", "ok"), [(200, True), (429, False), (503, False)])
     def test_the_startup_check_calls_an_overloaded_site_down(self, scraper, status, ok):
         page = '<form action="/login"><input type="password"></form>'
