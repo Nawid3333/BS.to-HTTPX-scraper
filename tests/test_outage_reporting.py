@@ -194,6 +194,33 @@ class TestOutageIsNotABug:
         assert out.count("no answer in time") == 1
         assert "checkpoint" not in out, "nothing was scraped, so there is nothing to resume"
 
+    def test_a_disk_error_is_not_blamed_on_the_network(self, scraper, capsys, caplog):
+        async def disk_full(**_kwargs):
+            raise OSError(28, "No space left on device")
+
+        scraper._async_run = disk_full
+        _run_from_menu(scraper)
+        out = capsys.readouterr().out
+        assert "A file could not be read or written" in out and "No space left" in out
+        assert "Network error" not in out
+        assert [r for r in caplog.records if r.getMessage().startswith("File error") and r.exc_info]
+
+    @pytest.mark.parametrize(("status", "ok"), [(200, True), (429, False), (503, False)])
+    def test_the_startup_check_calls_an_overloaded_site_down(self, scraper, status, ok):
+        page = '<form action="/login"><input type="password"></form>'
+        real_client = httpx.AsyncClient
+
+        def client(**kwargs):
+            kwargs.pop("http2", None)
+            kwargs.pop("limits", None)
+            answer = httpx.MockTransport(lambda _request: httpx.Response(status, text=page))
+            return real_client(**kwargs | {"transport": answer})
+
+        with mock.patch.object(httpx, "AsyncClient", client):
+            result = asyncio.run(scraper._probe_one_site("https://site.test"))
+        assert result["ok"] is ok
+        assert result["status_code"] == status
+
     def test_the_menu_says_when_there_is_something_to_resume(self, scraper, capsys):
         async def fail_midway(**_kwargs):
             scraper.completed_links = {LINK}

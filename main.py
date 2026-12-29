@@ -1322,10 +1322,15 @@ def _run_scrape_and_save(
         # load_checkpoint logged the reason.
         print("\n✗ The checkpoint could not be read, so nothing was scraped. It is left as it was.")
         print(term.dim("  Try again; if it stays unreadable, the menu offers to discard it."))
-    except (OSError, SiteRequestError) as exc:
+    except (SiteRequestError, ConnectionError, TimeoutError) as exc:
         print(f"\n✗ Network error occurred: {error_text(exc)}")
         _print_resume_hint(scraper, "→ What was scraped so far is kept in the checkpoint; run it again to resume.")
         logger.error("Network error in %s: %s", description, error_text(exc), extra=term.FILE_ONLY)
+    except OSError as exc:
+        # Saving the index, say, on a full disk: nothing to do with the site.
+        print(f"\n✗ A file could not be read or written: {error_text(exc)}")
+        _print_resume_hint(scraper, "→ What was scraped so far is kept in the checkpoint; run it again to resume.")
+        logger.exception("File error in %s", description, extra=term.FILE_ONLY)
     except Exception as exc:  # pylint: disable=broad-exception-caught
         print(f"\n✗ Unexpected error: {error_text(exc)}")
         logger.error(
