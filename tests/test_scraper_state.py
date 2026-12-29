@@ -213,6 +213,15 @@ class TestFailedSeries:
         scraper.save_failed_series()
         assert [entry["title"] for entry in scraper.load_failed_series()] == ["A"]
 
+    def test_a_list_that_cannot_be_saved_says_what_that_costs(self, scraper, caplog):
+        scraper.failed_links = [{"url": "https://x.test/a", "reason": "HTTP 503"}]
+        with mock.patch.object(sc, "atomic_write_json", side_effect=OSError("disk full")):
+            scraper.save_failed_series()
+        line, trace = caplog.records
+        assert "a retry will miss failures of this run: disk full" in line.getMessage()
+        assert sc.term.for_console(line)
+        assert trace.exc_info and not sc.term.for_console(trace)
+
     def test_a_corrupt_file_reads_as_empty_rather_than_raising(self, scraper):
         with open(scraper.failed_file, "w", encoding="utf-8") as fh:
             fh.write("[[[")

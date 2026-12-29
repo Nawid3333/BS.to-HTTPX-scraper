@@ -175,6 +175,25 @@ class TestOutageIsNotABug:
         assert not main._console_handler.filter(record), "the console gets one line"
         assert [r for r in caplog.records if "unexpected error" in r.getMessage() and main._console_handler.filter(r)]
 
+    @pytest.mark.parametrize(("error", "traced"), [(KeyError("boom"), True), (SiteRequestError("down"), False)])
+    def test_the_other_reads_leave_a_bugs_traceback_too(self, scraper, caplog, error, traced):
+        """The second read, the re-check of empty series and the catalogue comparison catch errors of their own."""
+        entry = {"title": "Alpha", "link": LINK, "url": f"https://site.test{LINK}"}
+
+        async def login(verify=True):
+            return httpx.AsyncClient()
+
+        with (
+            mock.patch.object(scraper, "_create_logged_in_client", login),
+            mock.patch.object(scraper, "_scrape_one_series", side_effect=error),
+            mock.patch.object(scraper, "_get_all_series", side_effect=error),
+        ):
+            asyncio.run(scraper.read_again([entry], []))
+            asyncio.run(scraper._rescrape_empty_series([entry]))
+            asyncio.run(scraper.get_catalogue_info_for_site("https://site.test"))
+        assert len([r for r in caplog.records if sc.error_text(error) in r.getMessage()]) == 3
+        assert len([r for r in caplog.records if r.exc_info]) == (3 if traced else 0)
+
     def test_an_outage_in_one_series_logs_no_traceback(self, scraper, caplog):
         async def unanswered(_client, _info):
             raise sc.SiteRequestError("no answer in time (ConnectTimeout)")

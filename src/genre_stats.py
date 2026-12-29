@@ -414,6 +414,7 @@ def scrape_genres(site_url: str | None = None) -> dict:
     except OSError as exc:
         print(f"\n✗ Could not save genre data: {exc}")
         logger.exception("Failed to save %s", GENRE_INDEX_FILE)
+        return data
 
     elapsed = time.perf_counter() - state["start"]
     print(f"\n✓ {data['scraped_count']:,}/{data['catalogue_total']:,} series recorded in {elapsed:.0f}s")

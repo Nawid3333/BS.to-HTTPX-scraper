@@ -506,9 +506,7 @@ class RefreshThatNeverStartedTests(_FlowTest):
         self.assertIsNone(record.exc_info)
         self.assertFalse(genre_stats.term.for_console(record), "it was just printed")
 
-    def test_a_refresh_keeps_each_old_label_until_a_page_replaces_it(self):
-        self._seed()
-
+    def _refresh_one_page(self):
         class _Client:
             async def aclose(self):
                 pass
@@ -529,7 +527,22 @@ class RefreshThatNeverStartedTests(_FlowTest):
             mock.patch.object(cls, "_get", page),
             mock.patch.object(cls, "get_ignored_slugs", lambda _self: set()),
         ):
-            self.run_capturing(genre_stats.scrape_genres, "https://example.test")
+            return self.run_capturing(genre_stats.scrape_genres, "https://example.test")
+
+    def test_a_refresh_that_could_not_be_saved_does_not_claim_it_was(self):
+        self._seed()
+        with (
+            mock.patch.object(genre_stats, "save_genres", side_effect=OSError("disk full")),
+            self.assertLogs(genre_stats.logger, "ERROR"),
+        ):
+            out = self._refresh_one_page()
+        self.assertIn("Could not save genre data: disk full", out)
+        self.assertNotIn("Saved to", out)
+        self.assertNotIn("series recorded", out)
+
+    def test_a_refresh_keeps_each_old_label_until_a_page_replaces_it(self):
+        self._seed()
+        self._refresh_one_page()
         labels = self._stored()["labels"]
         self.assertEqual(labels["action"], "Action", "the live page's label wins")
         self.assertEqual(labels["drama"], "Drama", "a label no page replaced is kept, not wiped")
